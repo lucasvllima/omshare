@@ -999,9 +999,38 @@ Panel {
 
   function openRadar() {
     radarOpen = !radarOpen
+    if (radarOpen) refreshClipboard()
     // Scanning is what a window does, so opening the radar on a machine that
     // is off opens one, for as long as the slider says.
     if (radarOpen && usable && !receiving && !busy) toggleOmdrop()
+  }
+
+  property bool clipboardAvailable: false
+  property string clipboardKind: "empty"
+  property string clipboardSummary: ""
+
+  function refreshClipboard() {
+    if (!clipboardInfoProc.running) clipboardInfoProc.running = true
+  }
+
+  Process {
+    id: clipboardInfoProc
+    command: [root.cli, "clipboard-info", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var cb = JSON.parse(text)
+          root.clipboardAvailable = !!cb.has_content
+          root.clipboardKind = cb.kind || "empty"
+          root.clipboardSummary = cb.summary || ""
+        } catch (e) {
+          root.clipboardAvailable = false
+          root.clipboardKind = "empty"
+          root.clipboardSummary = ""
+        }
+      }
+    }
   }
 
   Process {
@@ -1245,6 +1274,21 @@ Panel {
     sendProc.command = [root.cli, "send", "--pick", "--to", mac]
     sendProc.running = true
     root.close()   // out of the chooser's way; back when it answers
+  }
+
+  function sendClipboardTo(mac) {
+    if (sendProc.running || !clipboardAvailable) return
+    var named = peers.filter(function(p) { return p.mac === mac })
+    sendingTo = mac
+    sendingName = named.length ? named[0].name : ""
+    sendStatus = strings.t("send.sendingClipboard")
+    sendChosen = true
+    sendFailed = false
+    sendDone = false
+    sendingFile = ""
+    sendClose.stop()
+    sendProc.command = [root.cli, "send", "--clipboard", "--to", mac]
+    sendProc.running = true
   }
 
   Process {
@@ -1507,6 +1551,7 @@ Panel {
     if (opened) {
       shownSince = seenUntil
       refreshReceived()
+      refreshClipboard()
     }
     if (!opened && !pickingDir) {
       receivedOpen = false
@@ -1593,6 +1638,8 @@ Panel {
       onTextKey: function(t) {
         if (t === "d" || t === "D") root.toggleOmdrop()
         else if (t === "n" || t === "N") root.openRadar()
+        else if ((t === "c" || t === "C") && root.cursorTarget.indexOf("peer:") === 0)
+          root.sendClipboardTo(root.cursorTarget.substring(5))
       }
 
       ConfirmDialog {
@@ -1828,7 +1875,9 @@ Panel {
                     anchors.centerIn: parent
                     visible: arrivalThumb.status !== Image.Ready
                     textFormat: Text.PlainText
-                    text: "\uDB80\uDE14"
+                    text: arrivalRow.modelData.kind === "url" ? "\u{F0337}"
+                          : arrivalRow.modelData.kind === "text" ? "\u{F014D}"
+                          : "\uDB80\uDE14"
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.icon
@@ -2265,13 +2314,14 @@ Panel {
 
       Item {
         width: parent.width
-        implicitHeight: nameText.implicitHeight
+        implicitHeight: Math.max(nameText.implicitHeight, clipButton.visible ? clipButton.height : 0)
 
         Text {
           id: nameText
           anchors.left: parent.left
-          anchors.right: macText.left
-          anchors.rightMargin: Style.space(8)
+          anchors.right: clipButton.visible ? clipButton.left : macText.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
           text: row.peer.name || row.peer.mac
           color: root.foreground
@@ -2279,6 +2329,41 @@ Panel {
           font.pixelSize: Style.font.body
           font.bold: row.target
           elide: Text.ElideRight
+        }
+
+        Rectangle {
+          id: clipButton
+          visible: root.clipboardAvailable && !sendProc.running
+          anchors.right: macText.visible ? macText.left : parent.right
+          anchors.rightMargin: macText.visible ? Style.space(6) : 0
+          anchors.verticalCenter: parent.verticalCenter
+          width: Style.space(22)
+          height: width
+          radius: Style.space(5)
+          color: clipMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent"
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "\u{F014C}"
+            color: clipMouse.containsMouse ? Commons.Color.accent : root.note
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.icon
+          }
+
+          MouseArea {
+            id: clipMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.sendClipboardTo(row.peer.mac)
+          }
+
+          PanelToolTip {
+            visible: clipMouse.containsMouse
+            text: root.plain(strings.t("send.clipboardTooltip").arg(row.peer.name || row.peer.mac).arg(root.clipboardSummary))
+            fontFamily: root.fontFamily
+          }
         }
 
         Text {

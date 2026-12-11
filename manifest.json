@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.lucasvllima.omshare",
   "name": "Omshare - AirDrop & Quick Share",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Lucas Lima",
   "license": "MIT",
   "description": "Unified AirDrop (Apple) and Quick Share (Android & Windows) file sharing for Omarchy Linux, built upon Omdrop.",

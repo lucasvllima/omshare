@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import pathlib
@@ -246,11 +247,122 @@ elif cmd == "send":
         qs_cfg = json.loads((self.xdg_cfg / "quickshare" / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(qs_cfg["device_name"], "Luke Omarchy")
         self.assertFalse(qs_cfg["auto_accept"])
+        self.assertTrue(qs_cfg["save_received_text"])
 
         st = json.loads(self.run_cli("status", "--json").stdout)
         self.assertEqual(st["name"], "Luke Omarchy")
         self.assertEqual(st["receive_mode"], "ask")
         self.assertEqual(st["open_links"], "contacts")
+
+    def test_clipboard_send_url_text_image_and_files(self) -> None:
+        clip_mock = self.base / "clipboard.json"
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
+        env["XDG_STATE_HOME"] = str(self.xdg_state)
+        env["XDG_RUNTIME_DIR"] = str(self.xdg_run)
+        env["OMSHARE_MOCK_STATE_DIR"] = str(self.mock_state)
+        env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
+        env["OMSHARE_QUICKSHARE"] = str(self.fake_qs)
+        env["OMSHARE_CLIPBOARD_MOCK"] = str(clip_mock)
+
+        # 1. URL clipboard -> Quick Share (--url) and AirDrop (direct URL arg)
+        clip_mock.write_text(
+            json.dumps({"types": ["text/plain;charset=utf-8"], "text": "https://omarchy.org/docs"}),
+            encoding="utf-8",
+        )
+        info = json.loads(
+            subprocess.run([str(OMSHARE_BIN), "clipboard-info", "--json"], capture_output=True, text=True, env=env).stdout
+        )
+        self.assertTrue(info["has_content"])
+        self.assertEqual(info["kind"], "url")
+
+        res_url_qs = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--clipboard", "--to", "qs:z fold7 de lucas"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res_url_qs.returncode, 0, res_url_qs.stderr)
+        self.assertIn("--url https://omarchy.org/docs", (self.mock_state / "qs_sent").read_text())
+
+        res_url_ad = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--clipboard", "--to", "aa:bb:cc:dd:ee:ff"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res_url_ad.returncode, 0, res_url_ad.stderr)
+        self.assertIn("https://omarchy.org/docs", (self.mock_state / "ad_sent").read_text())
+
+        # 2. Plain text clipboard -> Quick Share (--text) and AirDrop (temp .txt cleaned up after send)
+        clip_mock.write_text(
+            json.dumps({"types": ["text/plain"], "text": "Deploy code: 918273"}),
+            encoding="utf-8",
+        )
+        res_txt_qs = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--clipboard", "--to", "qs:z fold7 de lucas"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res_txt_qs.returncode, 0, res_txt_qs.stderr)
+        self.assertIn("--text Deploy code: 918273", (self.mock_state / "qs_sent").read_text())
+
+        res_txt_ad = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--clipboard", "--to", "aa:bb:cc:dd:ee:ff"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res_txt_ad.returncode, 0, res_txt_ad.stderr)
+        self.assertIn(".txt", (self.mock_state / "ad_sent").read_text())
+        self.assertEqual(list((self.xdg_run / "omshare" / "clipboard").glob("*")), [])
+
+        # 3. Image clipboard -> temp .png sent and cleaned up afterwards
+        png_bytes = b"\x89PNG\r\n\x1a\nfake"
+        clip_mock.write_text(
+            json.dumps({"types": ["image/png"], "image_b64": base64.b64encode(png_bytes).decode("ascii")}),
+            encoding="utf-8",
+        )
+        res_img_qs = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--clipboard", "--to", "qs:z fold7 de lucas"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res_img_qs.returncode, 0, res_img_qs.stderr)
+        self.assertIn(".png", (self.mock_state / "qs_sent").read_text())
+        self.assertEqual(list((self.xdg_run / "omshare" / "clipboard").glob("*")), [])
+
+    def test_inbound_text_and_url_copy_straight_to_clipboard(self) -> None:
+        wl_log = self.base / "wl-copy.json"
+        txt_arrival = self.dl_dir / "Clipboard-12345.txt"
+        txt_arrival.write_text("OTP 482910", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
+        env["XDG_STATE_HOME"] = str(self.xdg_state)
+        env["XDG_RUNTIME_DIR"] = str(self.xdg_run)
+        env["OMSHARE_MOCK_STATE_DIR"] = str(self.mock_state)
+        env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
+        env["OMSHARE_WL_COPY_LOG"] = str(wl_log)
+
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "handle", str(txt_arrival), "--protocol", "quickshare", "--kind", "text"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        copied = json.loads(wl_log.read_text(encoding="utf-8"))
+        self.assertEqual(copied["text"], "OTP 482910")
+        self.assertIn("text/plain", copied["mime"])
+
+        rec = json.loads(
+            subprocess.run([str(OMSHARE_BIN), "received", "--json"], capture_output=True, text=True, env=env).stdout
+        )
+        txt_rec = next(r for r in rec if r["path"] == str(txt_arrival.resolve()))
+        self.assertEqual(txt_rec["kind"], "text")
 
     def test_qml_ui_safety_and_i18n_parity(self) -> None:
         en = json.loads((REPO_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))

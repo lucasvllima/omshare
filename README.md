@@ -15,7 +15,9 @@ Send and receive files and links natively with nearby **Android**, **Windows**, 
   - **Quick Share (Android & Windows)** works on **any** Linux PC or Mac with Bluetooth and Wi-Fi.
   - **AirDrop (iPhone, iPad & Mac)** activates automatically alongside Quick Share whenever an AWDL radio backend (`omdrop-awdl`, `omdrop-bcm4360`, or `omdrop-owl`) is installed.
 - **Unified Radar & Peer List:** Discovers nearby Android, Windows, and Apple devices together, tags each peer with its protocol (`Quick Share` or `AirDrop`), and routes outbound transfers automatically.
-- **Unified Received Drawer & Policies:** Shared device name, download directory, **Ask to receive** consent prompt, clipboard integration (`wl-copy`), and safe URL handling across both protocols.
+- **Unified Received Drawer & Bidirectional Clipboard:**
+  - **Send clipboard in 1 click:** Click the clipboard icon (`󰅌`) on any nearby Apple, Android, or Windows peer (or press `C` while focused, or run `omshare send --clipboard --to <peer>`) to send copied **text**, **URLs**, **screenshots/images**, or **copied files** directly.
+  - **Receive straight into clipboard:** Incoming text, web links, and images from Quick Share or AirDrop are automatically copied to the Wayland clipboard (`wl-copy`) alongside shared download directory, **Ask to receive** consent prompt, and safe URL handling.
 - **Multilingual & Theme-native:** Ships live Omarchy translations (`en`, `pt-BR`), follows Omarchy themes and `reduceMotion`, and enforces strict `Text.PlainText` UI safety on all untrusted peer names and filenames.
 
 ---
@@ -57,6 +59,9 @@ omshare off                        # Close window and stop receivers
 omshare status                     # Show active protocols and remaining time
 omshare peers                      # Discover nearby Apple, Android, and Windows peers
 omshare send --pick --to qs:ab9z   # Send files to a Quick Share device
+omshare send -c --to qs:ab9z       # Send current clipboard (text/URL/image/files) to Quick Share
+omshare send -c --to aa:bb:cc      # Send current clipboard (URL/text/image/files) to AirDrop
+omshare clipboard-info             # Show what is currently in the Wayland clipboard
 omshare send --pick --to aa:bb:cc  # Send files to an AirDrop device
 omshare received                   # List recent received files and links
 omshare receive-mode ask           # Prompt Accept/Decline before saving incoming files
