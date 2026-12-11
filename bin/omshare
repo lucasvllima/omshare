@@ -9,7 +9,9 @@ and quickshare-cli / open-quickshare for Android & Windows Quick Share.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
+import datetime
 import fcntl
 import json
 import os
@@ -23,7 +25,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 SELF = Path(__file__).resolve()
 PROJ = SELF.parent.parent
@@ -195,6 +197,7 @@ def sync_quickshare_config(settings: dict) -> None:
     data["device_name"] = settings["name"]
     data["download_dir"] = settings["download_dir"]
     data["auto_accept"] = settings["receive_mode"] == "auto" and settings["visibility"] == "everyone"
+    data["save_received_text"] = True
     try:
         qs_dir.mkdir(parents=True, exist_ok=True)
         qs_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
@@ -354,6 +357,219 @@ def has_apple_awdl_hardware() -> bool:
             return True
     except Exception:
         pass
+    return False
+
+
+# NetworkManager must leave awdl0 alone. A managed awdl0 is given a randomised
+# MAC and no IPv6 link-local, and the link-local is the only address an AirDrop
+# transfer can ever be delivered to -- so a managed awdl0 means no AirDrop at
+# all, however healthy every other surface looks.
+#
+# The driver package ships the setting as a vendor file
+# (/usr/lib/NetworkManager/conf.d/99-awdl-unmanaged.conf), and that is NOT
+# enough on its own. NetworkManager merges conf.d per key, reads /etc after
+# /usr/lib, and a plain `unmanaged-devices=` in any /etc snippet REPLACES the
+# vendor list rather than adding to it. One unrelated snippet keeping its own
+# interface unmanaged is therefore enough to drop awdl0 from the effective
+# configuration, and no amount of `nmcli general reload conf` brings it back:
+# the setting was never in force to reload. Diagnosed 2026-12-11, where
+# lerd-dns-link.conf (`unmanaged-devices=interface-name:lerd0`) silently voided
+# AirDrop on a machine whose driver, interface and firmware were all fine.
+#
+# So own the last word instead of trusting the vendor file: a `zz-` snippet in
+# /etc, read after every other one, that APPENDS awdl0 with `+=`.
+AWDL_NM_CONF = Path("/etc/NetworkManager/conf.d/zz-omshare-awdl-unmanaged.conf")
+AWDL_NM_CONF_BODY = (
+    "# Written by Omshare. NetworkManager must not manage awdl0: a managed awdl0\n"
+    "# gets no IPv6 link-local, and that is the only address AirDrop delivers to.\n"
+    "#\n"
+    "# `+=` and the `zz-` name are both load-bearing. conf.d is merged per key and\n"
+    "# read in order, so a plain `unmanaged-devices=` in any other /etc snippet\n"
+    "# would replace this list instead of adding to it.\n"
+    "[keyfile]\n"
+    "unmanaged-devices+=interface-name:awdl0\n"
+)
+
+
+def awdl_nm_state() -> str | None:
+    """NetworkManager's own state for awdl0, or None when NM is not in the picture."""
+    override = os.environ.get("OMSHARE_AWDL_NM_STATE")
+    if override is not None:
+        return override or None
+    if not shutil.which("nmcli"):
+        return None
+    try:
+        if subprocess.run(["systemctl", "is-active", "--quiet", "NetworkManager"], timeout=3).returncode != 0:
+            return None
+        res = subprocess.run(
+            ["nmcli", "-g", "GENERAL.STATE", "device", "show", "awdl0"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+    except Exception:
+        return None
+    return (res.stdout or "").strip() or None
+
+
+def awdl_unmanaged_in_nm_config() -> bool:
+    """Whether NetworkManager's merged configuration leaves awdl0 alone for good."""
+    override = os.environ.get("OMSHARE_AWDL_NM_IN_CONFIG")
+    if override is not None:
+        return override == "1"
+    if not shutil.which("NetworkManager"):
+        return False
+    try:
+        res = subprocess.run(
+            ["NetworkManager", "--print-config"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+    except Exception:
+        return False
+    for line in (res.stdout or "").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() != "unmanaged-devices":
+            continue
+        for spec in value.split(","):
+            spec = spec.strip()
+            if spec in ("*", "interface-name:awdl0", "awdl0"):
+                return True
+    return False
+
+
+def awdl_nm_blocks() -> bool:
+    """True when NetworkManager still holds awdl0, which voids AirDrop entirely."""
+    state = awdl_nm_state()
+    if state is None:
+        return False
+    # A runtime release (`nmcli device set awdl0 managed no`) reads as unmanaged
+    # and is undone by the next boot. Only the configuration counts as fixed.
+    return "(unmanaged)" not in state or not awdl_unmanaged_in_nm_config()
+
+
+def awdl_addrgenmode_none() -> bool:
+    """Whether awdl0 is barred from ever getting an IPv6 address of its own.
+
+    NetworkManager sets addrgenmode `none` on a device it takes over and does
+    not put it back when the device is released, so this outlives the managing
+    it came from: a released, unmanaged awdl0 with a live radio and a healthy
+    firmware still gets no link-local, and AirDrop is dead with every other
+    surface clean. The system default is eui64, so `none` here is never ours.
+    """
+    override = os.environ.get("OMSHARE_AWDL_ADDRGENMODE")
+    if override is not None:
+        return override == "none"
+    try:
+        # 0 eui64, 1 none, 2 stable-privacy, 3 random.
+        return Path("/proc/sys/net/ipv6/conf/awdl0/addr_gen_mode").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def awdl_has_carrier() -> bool:
+    """Whether awdl0 is operationally up. It is not, until the radio is on."""
+    override = os.environ.get("OMSHARE_AWDL_CARRIER")
+    if override is not None:
+        return override == "1"
+    try:
+        return Path("/sys/class/net/awdl0/carrier").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def awdl_has_link_local() -> bool:
+    """The address AirDrop is carried over. Without it there is no AirDrop at all."""
+    override = os.environ.get("OMSHARE_AWDL_LINK_LOCAL")
+    if override is not None:
+        return override == "1"
+    try:
+        res = subprocess.run(
+            ["ip", "-6", "addr", "show", "dev", "awdl0", "scope", "link"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+    except Exception:
+        return False
+    return "inet6" in (res.stdout or "")
+
+
+def ensure_awdl_unmanaged() -> bool:
+    """Release awdl0 from NetworkManager, for real. Interactive: uses sudo."""
+    if not awdl_nm_blocks():
+        # Already released for good -- but a link poisoned while it was managed
+        # does not heal on its own, so the address still has to be checked.
+        return repair_awdl_addrgenmode()
+    print(
+        f"\n[•] NetworkManager is still managing awdl0 ({awdl_nm_state()}), "
+        "which leaves AirDrop with no address to receive on."
+    )
+    res = subprocess.run(
+        ["sudo", "tee", str(AWDL_NM_CONF)],
+        input=AWDL_NM_CONF_BODY,
+        text=True,
+        stdout=subprocess.DEVNULL,
+    )
+    if res.returncode != 0:
+        print(f"[!] Could not write {AWDL_NM_CONF}. AirDrop will stay unavailable.")
+        return False
+    subprocess.call(["sudo", "nmcli", "general", "reload", "conf"])
+    if awdl_nm_blocks():
+        print(
+            f"[!] awdl0 is still managed ({awdl_nm_state()}). "
+            f"{AWDL_NM_CONF} is in place, so a restart will apply it."
+        )
+        return False
+    print("[✓] awdl0 released from NetworkManager.")
+    return repair_awdl_addrgenmode()
+
+
+def repair_awdl_addrgenmode() -> bool:
+    """Give an already-poisoned awdl0 its link-local back. Interactive: uses sudo.
+
+    Released is not the same as addressable. NetworkManager sets addrgenmode
+    `none` on a device it takes over, and nothing puts it back when the device
+    is later released -- so the kernel generates no link-local for it, however
+    unmanaged it now is, and AirDrop stays dead with every other surface clean.
+    The interface's own link-local has to be unblocked by hand exactly once, for
+    the interface that was already poisoned; once the NetworkManager snippet is
+    in place from boot, a fresh awdl0 is never touched and inherits the
+    system default.
+
+    `addrgenmode` only takes effect as the link comes up, so the link is
+    bounced. Safe here: this runs from setup, never inside an open window.
+    """
+    if awdl_has_link_local():
+        return True
+    if not Path("/sys/class/net/awdl0").exists():
+        return False
+    print("[•] awdl0 has no IPv6 link-local: NetworkManager left it with addrgenmode `none`.")
+    rc = subprocess.call(["sudo", "ip", "link", "set", "awdl0", "addrgenmode", "eui64"])
+    if rc == 0:
+        subprocess.call(["sudo", "ip", "link", "set", "awdl0", "down"])
+        subprocess.call(["sudo", "ip", "link", "set", "awdl0", "up"])
+        for _ in range(20):
+            if awdl_has_link_local():
+                break
+            time.sleep(0.5)
+    if awdl_has_link_local():
+        print("[✓] awdl0 has its link-local address; AirDrop can receive.")
+        return True
+    # No address yet is the expected, correct answer while the radio is off:
+    # the kernel generates a link-local as the link gains carrier, and an AWDL
+    # link gains carrier only once the firmware has AWDL enabled -- which is
+    # what opening a window does. Demanding the address here reported a healthy
+    # machine as broken and named a Wi-Fi driver reload as the way out, which is
+    # the same wrong turn the panel's old no_awdl0 text took.
+    if not awdl_has_carrier():
+        print("[✓] addrgenmode set to eui64; awdl0 takes its address when the radio comes up.")
+        return True
+    print(
+        "[!] awdl0 has carrier but still no link-local. Recreating it brings one up:\n"
+        "    sudo /usr/lib/omdrop/awdl-up --reload   (briefly drops Wi-Fi)"
+    )
     return False
 
 
@@ -663,11 +879,36 @@ def cmd_doctor(args: list[str]) -> int:
             }
         )
 
+    # A blocker no working panel can see for itself: the driver is installed,
+    # the interface exists, the firmware is fine, and AirDrop is still dead
+    # because NetworkManager holds awdl0 and so it has no link-local. Reported
+    # like the firewall item -- named, fixable, and never making Omshare itself
+    # unready, because Quick Share is unaffected and works throughout.
+    if ad_info["installed"] and awdl_nm_blocks():
+        missing.append(
+            {
+                "id": "awdl-nm",
+                "say": "NetworkManager is managing awdl0, so AirDrop has no address to receive on. "
+                "Click below to release it.",
+            }
+        )
+
+    if ad_info["installed"] and not awdl_nm_blocks() and awdl_addrgenmode_none():
+        missing.append(
+            {
+                "id": "awdl-addrgen",
+                "say": "awdl0 is set to generate no IPv6 address, so AirDrop cannot receive. "
+                "Click below to fix it.",
+            }
+        )
+
     if "--json" in args:
         print(
             json.dumps(
                 {
-                    "ready": not any(m["id"] != "firewall" for m in missing),
+                    "ready": not any(
+                        m["id"] not in ("firewall", "awdl-nm", "awdl-addrgen") for m in missing
+                    ),
                     "missing": missing,
                     "offers": offers,
                 }
@@ -871,9 +1112,166 @@ def describe_files(files: list[str]) -> str:
     return f"{len(files)} files"
 
 
+CLIPBOARD_IMAGE_MIMES = [
+    ("image/png", ".png"),
+    ("image/jpeg", ".jpg"),
+    ("image/webp", ".webp"),
+    ("image/gif", ".gif"),
+]
+MAX_CLIPBOARD_TEXT_BYTES = 262144
+MAX_CLIPBOARD_IMAGE_BYTES = 64 * 1024 * 1024
+
+
+def is_single_http_url(text: str) -> bool:
+    s = text.strip()
+    if not s or len(s) > 4096 or any(ch.isspace() for ch in s):
+        return False
+    parsed = urlparse(s)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def read_raw_clipboard() -> dict:
+    """Read clipboard metadata and content from Wayland (`wl-paste`) or test mock."""
+    mock_file = os.environ.get("OMSHARE_CLIPBOARD_MOCK")
+    if mock_file:
+        p = Path(mock_file)
+        if not p.is_file():
+            return {"kind": "empty"}
+        data = json.loads(p.read_text(encoding="utf-8"))
+        types = list(data.get("types") or [])
+        uri_list = str(data.get("uri_list") or "")
+        text_val = str(data.get("text") or "")
+        img_b64 = str(data.get("image_b64") or "")
+        img_bytes = base64.b64decode(img_b64) if img_b64 else b""
+    else:
+        if not shutil.which("wl-paste"):
+            return {"kind": "empty"}
+        try:
+            lt = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2)
+            if lt.returncode != 0:
+                return {"kind": "empty"}
+            types = [t.strip() for t in lt.stdout.splitlines() if t.strip()]
+        except Exception:
+            return {"kind": "empty"}
+        uri_list = ""
+        text_val = ""
+        img_bytes = b""
+
+    if not types:
+        return {"kind": "empty"}
+
+    # 1. Copied local files (Nautilus/Folio Ctrl+C)
+    if "text/uri-list" in types:
+        if not mock_file:
+            try:
+                ur = subprocess.run(
+                    ["wl-paste", "--no-newline", "--type", "text/uri-list"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                uri_list = ur.stdout if ur.returncode == 0 else ""
+            except Exception:
+                uri_list = ""
+        local_files: list[str] = []
+        for raw_uri in uri_list.splitlines():
+            u_str = raw_uri.strip()
+            if not u_str or u_str.startswith("#"):
+                continue
+            parsed = urlparse(u_str)
+            if parsed.scheme == "file":
+                candidate = Path(unquote(parsed.path))
+                if candidate.exists():
+                    local_files.append(str(candidate.resolve()))
+        if local_files:
+            return {
+                "kind": "files",
+                "files": local_files,
+                "summary": describe_files(local_files),
+            }
+
+    # 2. Copied image / screenshot
+    for mime, ext in CLIPBOARD_IMAGE_MIMES:
+        if mime in types:
+            if not mock_file:
+                try:
+                    ir = subprocess.run(
+                        ["wl-paste", "--type", mime],
+                        capture_output=True,
+                        timeout=4,
+                    )
+                    if ir.returncode == 0 and 0 < len(ir.stdout) <= MAX_CLIPBOARD_IMAGE_BYTES:
+                        img_bytes = ir.stdout
+                except Exception:
+                    img_bytes = b""
+            if img_bytes:
+                return {
+                    "kind": "image",
+                    "mime": mime,
+                    "ext": ext,
+                    "bytes": img_bytes,
+                    "summary": f"Image ({ext.lstrip('.').upper()})",
+                }
+
+    # 3. Copied URL or plain text
+    text_mimes = [t for t in types if t.startswith("text/plain") or t in ("UTF8_STRING", "STRING", "TEXT")]
+    if text_mimes:
+        if not mock_file:
+            try:
+                tr = subprocess.run(
+                    ["wl-paste", "--no-newline", "--type", text_mimes[0]],
+                    capture_output=True,
+                    timeout=2,
+                )
+                if tr.returncode == 0 and tr.stdout:
+                    text_val = tr.stdout[:MAX_CLIPBOARD_TEXT_BYTES].decode("utf-8", errors="replace")
+            except Exception:
+                text_val = ""
+        cleaned = text_val.strip()
+        if cleaned:
+            if is_single_http_url(cleaned):
+                short = cleaned[:44] + ("…" if len(cleaned) > 44 else "")
+                return {"kind": "url", "url": cleaned, "summary": short}
+            first_line = " ".join(cleaned.splitlines()[:1]).strip()
+            short = first_line[:36] + ("…" if len(first_line) > 36 else "")
+            return {"kind": "text", "text": text_val[:MAX_CLIPBOARD_TEXT_BYTES], "summary": short or f"{len(cleaned)} chars"}
+
+    return {"kind": "empty"}
+
+
+def cmd_clipboard_info(args: list[str]) -> int:
+    cb = read_raw_clipboard()
+    kind = cb.get("kind", "empty")
+    info = {
+        "has_content": kind != "empty",
+        "kind": kind,
+        "summary": str(cb.get("summary") or ""),
+    }
+    if "--json" in args:
+        print(json.dumps(info))
+        return 0
+    if not info["has_content"]:
+        print("Clipboard is empty.")
+        return 1
+    print(f"Clipboard ({kind}): {info['summary']}")
+    return 0
+
+
+def write_temp_clipboard_file(content: bytes, ext: str) -> Path:
+    cdir = runtime_dir() / "clipboard"
+    cdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cdir, 0o700)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = cdir / f"Clipboard-{stamp}-{os.getpid()}{ext}"
+    dest.write_bytes(content)
+    os.chmod(dest, 0o600)
+    return dest
+
+
 def cmd_send(args: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="omshare send", add_help=False)
     parser.add_argument("--pick", action="store_true")
+    parser.add_argument("-c", "--clipboard", action="store_true")
     parser.add_argument("--to", dest="target", default="")
     parser.add_argument("files", nargs="*")
     parsed, unknown = parser.parse_known_args(args)
@@ -881,107 +1279,169 @@ def cmd_send(args: list[str]) -> int:
     target = parsed.target.strip()
     files = list(parsed.files)
     settings = load_settings()
+    is_qs = target.lower().startswith("qs:")
 
-    if parsed.pick and not files:
-        start_dir = settings["send_from"] if (settings["send_from"] and Path(settings["send_from"]).is_dir()) else settings["download_dir"]
-        files = pick_paths("files", start_dir, "Choose files to send")
-        if not files:
-            return 1
-        parent = str(Path(files[0]).resolve().parent)
-        save_settings({"send_from": parent})
+    temp_files: list[Path] = []
+    qs_extra_args: list[str] = []
+    custom_label = ""
 
-    if not files:
-        sys.stderr.write("omshare: specify files to send or pass --pick.\n")
-        return 2
+    try:
+        if parsed.clipboard:
+            cb = read_raw_clipboard()
+            kind = cb.get("kind", "empty")
+            if kind == "empty":
+                sys.stderr.write("Clipboard is empty.\n")
+                return 1
+            if kind == "files":
+                files = list(cb["files"])
+                custom_label = describe_files(files)
+            elif kind == "image":
+                tf = write_temp_clipboard_file(cb["bytes"], cb["ext"])
+                temp_files.append(tf)
+                files = [str(tf)]
+                custom_label = f"clipboard image ({tf.suffix.lstrip('.').upper()})"
+            elif kind == "url":
+                url_val = str(cb["url"])
+                custom_label = "clipboard link"
+                if is_qs:
+                    qs_extra_args = ["--url", url_val]
+                else:
+                    files = [url_val]
+            elif kind == "text":
+                text_val = str(cb["text"])
+                custom_label = "clipboard text"
+                if is_qs:
+                    qs_extra_args = ["--text", text_val]
+                else:
+                    tf = write_temp_clipboard_file(text_val.encode("utf-8"), ".txt")
+                    temp_files.append(tf)
+                    files = [str(tf)]
+        elif parsed.pick and not files:
+            start_dir = (
+                settings["send_from"]
+                if (settings["send_from"] and Path(settings["send_from"]).is_dir())
+                else settings["download_dir"]
+            )
+            files = pick_paths("files", start_dir, "Choose files to send")
+            if not files:
+                return 1
+            parent = str(Path(files[0]).resolve().parent)
+            save_settings({"send_from": parent})
 
-    if target.lower().startswith("qs:"):
-        qs_bin = find_quickshare()
-        if not qs_bin:
-            sys.stderr.write("omshare: quickshare-cli is not installed.\n")
-            return 1
-        qs_id = target[3:]
-        label = describe_files(files)
-        print(f"Preparing {label}...", flush=True)
+        if not files and not qs_extra_args:
+            sys.stderr.write("omshare: specify files to send, --pick, or --clipboard.\n")
+            return 2
 
-        cmd = [
-            qs_bin,
-            "send",
-            "--to",
-            qs_id,
-            "-y",
-            "--timeout",
-            "15",
-            "--name",
-            settings["name"],
-            *files,
-        ]
-        child = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
+        if is_qs:
+            qs_bin = find_quickshare()
+            if not qs_bin:
+                sys.stderr.write("omshare: quickshare-cli is not installed.\n")
+                return 1
+            qs_id = target[3:]
+            label = custom_label or describe_files(files)
+            print(f"Preparing {label}...", flush=True)
 
-        def forward_term(signum: int, _frame: object) -> None:
-            if child.poll() is None:
-                try:
-                    child.terminate()
-                except ProcessLookupError:
-                    pass
-            sys.exit(130)
+            cmd = [
+                qs_bin,
+                "send",
+                "--to",
+                qs_id,
+                "-y",
+                "--timeout",
+                "15",
+                "--name",
+                settings["name"],
+                *qs_extra_args,
+                *files,
+            ]
+            child = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
 
-        signal.signal(signal.SIGTERM, forward_term)
-        signal.signal(signal.SIGINT, forward_term)
+            def forward_term(signum: int, _frame: object) -> None:
+                if child.poll() is None:
+                    try:
+                        child.terminate()
+                    except ProcessLookupError:
+                        pass
+                for tf in temp_files:
+                    tf.unlink(missing_ok=True)
+                sys.exit(130)
 
-        last_pct = -1
-        last_err = ""
-        assert child.stdout is not None
-        while True:
-            chunk: list[str] = []
+            signal.signal(signal.SIGTERM, forward_term)
+            signal.signal(signal.SIGINT, forward_term)
+
+            last_pct = -1
+            last_err = ""
+            assert child.stdout is not None
             while True:
-                ch = child.stdout.read(1)
-                if not ch:
+                chunk: list[str] = []
+                while True:
+                    ch = child.stdout.read(1)
+                    if not ch:
+                        break
+                    chunk.append(ch)
+                    if ch in ("\n", "\r"):
+                        break
+                if not chunk:
                     break
-                chunk.append(ch)
-                if ch in ("\n", "\r"):
-                    break
-            if not chunk:
-                break
-            line = ANSI_RE.sub("", "".join(chunk)).strip()
-            if not line:
-                continue
-            m_pct = QS_PCT_RE.search(line)
-            if m_pct:
-                pct = int(float(m_pct.group(1)))
-                if pct != last_pct and (pct % 5 == 0 or pct >= 99):
-                    last_pct = pct
-                    print(f"Sending {label} ({pct}%)...", flush=True)
-                continue
-            low = line.lower()
-            if "scanning for devices" in low or "connecting" in low:
-                print(f"Connecting to {qs_id}...", flush=True)
-            elif "waiting" in low or "pin" in low or "consent" in low or "accept" in low:
-                print("Waiting for them to accept...", flush=True)
-            elif "complete" in low or "finished" in low or "sent" in low:
-                print(f"Sent {label}", flush=True)
-            elif "error" in low or "failed" in low or "declined" in low or "rejected" in low or "no quick share" in low or "no discovered" in low:
-                last_err = line
+                line = ANSI_RE.sub("", "".join(chunk)).strip()
+                if not line:
+                    continue
+                m_pct = QS_PCT_RE.search(line)
+                if m_pct:
+                    pct = int(float(m_pct.group(1)))
+                    if pct != last_pct and (pct % 5 == 0 or pct >= 99):
+                        last_pct = pct
+                        print(f"Sending {label} ({pct}%)...", flush=True)
+                    continue
+                low = line.lower()
+                if "scanning for devices" in low or "connecting" in low:
+                    print(f"Connecting to {qs_id}...", flush=True)
+                elif "waiting" in low or "pin" in low or "consent" in low or "accept" in low:
+                    print("Waiting for them to accept...", flush=True)
+                elif "complete" in low or "finished" in low or "sent" in low:
+                    print(f"Sent {label}", flush=True)
+                elif (
+                    "error" in low
+                    or "failed" in low
+                    or "declined" in low
+                    or "rejected" in low
+                    or "no quick share" in low
+                    or "no discovered" in low
+                ):
+                    last_err = line
 
-        rc = child.wait()
-        if rc != 0:
-            sys.stderr.write((last_err or f"Quick Share transfer failed (exit {rc}).") + "\n")
-            return rc
-        print(f"Sent {label}", flush=True)
-        return 0
+            rc = child.wait()
+            if rc != 0:
+                sys.stderr.write((last_err or f"Quick Share transfer failed (exit {rc}).") + "\n")
+                return rc
+            print(f"Sent {label}", flush=True)
+            return 0
 
-    # Delegate AirDrop targets to omdrop.
-    ad_cmd = [omdrop_bin(), "send"]
-    if target:
-        ad_cmd.extend(["--to", target])
-    ad_cmd.extend(unknown)
-    ad_cmd.extend(files)
-    return subprocess.call(ad_cmd)
+        # Delegate AirDrop targets to omdrop.
+        if parsed.clipboard:
+            label = custom_label or describe_files(files)
+            print(f"Preparing {label}...", flush=True)
+        ad_cmd = [omdrop_bin(), "send"]
+        if target:
+            ad_cmd.extend(["--to", target])
+        ad_cmd.extend(unknown)
+        ad_cmd.extend(files)
+        rc = subprocess.call(ad_cmd)
+        if rc == 0 and parsed.clipboard:
+            print(f"Sent {custom_label or describe_files(files)}", flush=True)
+        return rc
+    finally:
+        for tf in temp_files:
+            try:
+                tf.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def extract_safe_url(path: Path) -> str | None:
@@ -1121,17 +1581,57 @@ def play_chime() -> None:
         subprocess.Popen(["paplay", str(chime)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def copy_value_to_clipboard(data: bytes, mime: str | None = None) -> None:
+    mock_log = os.environ.get("OMSHARE_WL_COPY_LOG")
+    if mock_log:
+        Path(mock_log).write_text(
+            json.dumps({"mime": mime or "text/plain", "text": data.decode("utf-8", errors="replace")}),
+            encoding="utf-8",
+        )
+        return
+    if mock_dir() is not None or not shutil.which("wl-copy"):
+        return
+    cmd = ["wl-copy"]
+    if mime:
+        cmd.extend(["--type", mime])
+    try:
+        subprocess.run(cmd, input=data, timeout=2, check=False)
+    except Exception:
+        pass
+
+
 def cmd_handle(args: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="omshare handle", add_help=False)
     parser.add_argument("path")
     parser.add_argument("--protocol", default="quickshare")
     parser.add_argument("--started", type=int, default=None)
     parser.add_argument("--sender", default="")
+    parser.add_argument("--kind", default="")
+    # AirDrop arrivals come with their clipboard already written: `omdrop watch`
+    # reads the receiver's `stored NAME` lines and runs its own copy_to_clipboard,
+    # which decodes HEIC and knows the image types. Copying again here would put
+    # two wl-copy processes on the same selection for one arrival, and the winner
+    # would be whichever forked last. So the caller says who owns the clipboard,
+    # and for AirDrop it is not us -- we only owe the arrival its record.
+    parser.add_argument("--no-clipboard", action="store_true")
     parsed = parser.parse_args(args)
 
     fpath = Path(parsed.path).resolve()
     if not fpath.exists():
         return 1
+
+    settings = load_settings()
+    url = extract_safe_url(fpath)
+    is_text_snippet = (
+        parsed.kind == "text"
+        or (fpath.is_file() and fpath.suffix.lower() == ".txt" and fpath.stat().st_size <= MAX_CLIPBOARD_TEXT_BYTES)
+    )
+    text_snippet = ""
+    if is_text_snippet and not url:
+        try:
+            text_snippet = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text_snippet = ""
 
     now_ms = int(time.time() * 1000)
     prev = preview_for_path(fpath)
@@ -1139,6 +1639,7 @@ def cmd_handle(args: list[str]) -> int:
         "path": str(fpath),
         "time": now_ms,
         "protocol": parsed.protocol,
+        "kind": "url" if url else ("text" if text_snippet else "file"),
     }
     if parsed.started:
         record["started"] = parsed.started
@@ -1147,28 +1648,38 @@ def cmd_handle(args: list[str]) -> int:
     if parsed.sender:
         record["sender"] = parsed.sender[:120]
 
-    sdir = state_dir()
-    sdir.mkdir(parents=True, exist_ok=True)
-    with (sdir / "arrivals.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record) + "\n")
+    # The record is what the Received drawer reads, and losing it must not cost
+    # the arrival its clipboard and its chime. The AirDrop receiver runs under
+    # ProtectHome=read-only with an explicit ReadWritePaths, so an unwritable
+    # state directory is a configuration this has to survive and report, not
+    # die on: unhandled, it took the whole handler down after the file was
+    # already stored, and with stderr discarded by the caller it looked like
+    # nothing had happened at all.
+    try:
+        sdir = state_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        with (sdir / "arrivals.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    except OSError as exc:
+        sys.stderr.write(f"omshare: could not record the arrival in {state_dir()}: {exc}\n")
 
-    settings = load_settings()
-    url = extract_safe_url(fpath)
+    if parsed.no_clipboard:
+        pass
+    elif url:
+        copy_value_to_clipboard(url.encode("utf-8"))
+    elif text_snippet:
+        copy_value_to_clipboard(text_snippet.encode("utf-8"), "text/plain;charset=utf-8")
+    elif prev and fpath.suffix.lower() in {".png", ".jpg", ".jpeg"} and mock_dir() is None and shutil.which("wl-copy"):
+        mime = "image/png" if fpath.suffix.lower() == ".png" else "image/jpeg"
+        try:
+            with fpath.open("rb") as img_fh:
+                subprocess.Popen(["wl-copy", "--type", mime], stdin=img_fh)
+        except Exception:
+            pass
+    else:
+        copy_value_to_clipboard(str(fpath).encode("utf-8"))
 
     if mock_dir() is None:
-        if shutil.which("wl-copy"):
-            try:
-                if url:
-                    subprocess.run(["wl-copy"], input=url.encode("utf-8"), timeout=2)
-                elif prev and fpath.suffix.lower() in {".png", ".jpg", ".jpeg"}:
-                    mime = "image/png" if fpath.suffix.lower() == ".png" else "image/jpeg"
-                    with fpath.open("rb") as img_fh:
-                        subprocess.Popen(["wl-copy", "--type", mime], stdin=img_fh)
-                else:
-                    subprocess.run(["wl-copy"], input=str(fpath).encode("utf-8"), timeout=2)
-            except Exception:
-                pass
-
         play_chime()
 
         safe_name = fpath.name.replace("<", "‹").replace(">", "›")[:140]
@@ -1178,9 +1689,17 @@ def cmd_handle(args: list[str]) -> int:
             safe_sender = parsed.sender.replace("<", "‹").replace(">", "›")[:60]
             title = f"{proto_label} from {safe_sender}"
 
+        if url:
+            body = f"Copied link to clipboard: {url[:120]}"
+        elif text_snippet:
+            one_line = " ".join(text_snippet.strip().splitlines()[:1]).replace("<", "‹").replace(">", "›")[:100]
+            body = f"Copied to clipboard: {one_line}"
+        else:
+            body = safe_name
+
         if shutil.which("notify-send"):
             subprocess.Popen(
-                ["notify-send", "--app-name=Omshare", title, url if url else safe_name],
+                ["notify-send", "--app-name=Omshare", title, body],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -1199,15 +1718,30 @@ def cmd_handle(args: list[str]) -> int:
 
 def cmd_act(args: list[str]) -> int:
     if len(args) < 2:
-        sys.stderr.write("usage: omshare act open|shell|browse FILE\n")
+        sys.stderr.write("usage: omshare act open|copy|shell|browse FILE\n")
         return 2
     action, target = args[0], args[1]
     fpath = Path(target)
+    if action == "copy":
+        url = extract_safe_url(fpath)
+        if url:
+            copy_value_to_clipboard(url.encode("utf-8"))
+            return 0
+        if fpath.is_file() and fpath.suffix.lower() == ".txt" and fpath.stat().st_size <= MAX_CLIPBOARD_TEXT_BYTES:
+            copy_value_to_clipboard(fpath.read_bytes(), "text/plain;charset=utf-8")
+            return 0
+        if fpath.exists():
+            copy_value_to_clipboard(str(fpath.resolve()).encode("utf-8"))
+            return 0
+        return 1
     if action == "open":
         url = extract_safe_url(fpath)
         if url:
+            copy_value_to_clipboard(url.encode("utf-8"))
             subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             return 0
+        if fpath.is_file() and fpath.suffix.lower() == ".txt" and fpath.stat().st_size <= MAX_CLIPBOARD_TEXT_BYTES:
+            copy_value_to_clipboard(fpath.read_bytes(), "text/plain;charset=utf-8")
         if fpath.exists():
             if shutil.which("nautilus"):
                 subprocess.Popen(
@@ -1412,6 +1946,10 @@ def install_airdrop_backend_interactive() -> None:
                 else:
                     print("[!] Commit verification failed for omdrop-awdl.")
 
+    # The driver package only drops the vendor NetworkManager snippet; making it
+    # true on a running system is ours to do.
+    ensure_awdl_unmanaged()
+
     if ufw_blocks_port(8771, ipv6_awdl=True):
         print("\n[•] Adding UFW rule for Apple AirDrop (awdl0 TCP 8771)...")
         subprocess.call([omdrop_bin(), "firewall", "install"])
@@ -1458,6 +1996,9 @@ def cmd_setup_interactive(_args: list[str]) -> int:
     ad_installed = ad is not None and ad.get("visible") is not None
     if ad_installed:
         print("[✓] Apple AirDrop radio backend is installed.")
+        # Installed is not the same as usable: check the one thing that silently
+        # voids it on a machine where everything else is in place.
+        ensure_awdl_unmanaged()
         if ufw_blocks_port(8771, ipv6_awdl=True):
             subprocess.call([omdrop_bin(), "firewall", "install"])
     elif has_apple_awdl_hardware():
@@ -1509,6 +2050,7 @@ def main() -> int:
         "peers": cmd_peers,
         "list": cmd_peers,
         "send": cmd_send,
+        "clipboard-info": cmd_clipboard_info,
         "received": cmd_received,
         "handle": cmd_handle,
         "act": cmd_act,
@@ -1538,7 +2080,8 @@ def main() -> int:
             "  toggle [window]             Toggle receiving on or off\n"
             "  status [--json]             Show unified AirDrop & Quick Share status\n"
             "  peers [--json] [-n --stream] Discover nearby Apple, Android & Windows peers\n"
-            "  send [--pick] --to <peer>   Send files via AirDrop or Quick Share\n"
+            "  send [--pick|--clipboard] --to <peer> Send files or clipboard via AirDrop or Quick Share\n"
+            "  clipboard-info [--json]     Inspect current Wayland clipboard content\n"
             "  received [--json]           List recent received files and links\n"
             "  name [NAME]                 Get or set advertised device name\n"
             "  dir [--pick|PATH]           Get or set download folder\n"

@@ -27,7 +27,8 @@ OMSHARE_BIN = PROJ / "bin" / "omshare"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
 INCOMING_RE = re.compile(r"^Incoming share from (.+?) \(PIN: ([^)]+)\)\s*$")
 FROM_SUBTITLE_RE = re.compile(r"^From (.+?) \(([^)]+)\) .*PIN:\s*(\S+)")
-SAVED_FILE_RE = re.compile(r"^\s*Saved(?: text)?:\s+(.+?)\s*$")
+SAVED_TEXT_RE = re.compile(r"^\s*Saved text:\s+(.+?)\s*$")
+SAVED_FILE_RE = re.compile(r"^\s*Saved:\s+(.+?)\s*$")
 RECEIVED_URL_RE = re.compile(r"^\s*Received URL:\s+(\S+)\s*$")
 
 
@@ -164,12 +165,14 @@ def save_url_file(out_dir: Path, url: str) -> Path | None:
         return None
 
 
-def notify_handle(path: Path, started_ms: int | None, sender: str) -> None:
+def notify_handle(path: Path, started_ms: int | None, sender: str, kind: str = "") -> None:
     cmd = [str(OMSHARE_BIN), "handle", str(path), "--protocol", "quickshare"]
     if started_ms:
         cmd.extend(["--started", str(started_ms)])
     if sender:
         cmd.extend(["--sender", sender[:120]])
+    if kind:
+        cmd.extend(["--kind", kind])
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -236,6 +239,7 @@ def main() -> int:
     collecting_offer = False
     transfer_started_ms: int | None = None
     completed_any = False
+    skip_duplicate_url_text = False
 
     assert child.stdout is not None
     while True:
@@ -300,8 +304,30 @@ def main() -> int:
                 transfer_started_ms = int(time.time() * 1000)
             continue
 
+        m_saved_text = SAVED_TEXT_RE.match(clean)
+        if m_saved_text:
+            saved_path = Path(m_saved_text.group(1).strip())
+            if skip_duplicate_url_text:
+                skip_duplicate_url_text = False
+                try:
+                    saved_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            if saved_path.exists():
+                friendly = saved_path.with_name(saved_path.name.replace("received-text-", "Clipboard-"))
+                try:
+                    saved_path.rename(friendly)
+                    saved_path = friendly
+                except OSError:
+                    pass
+                notify_handle(saved_path, transfer_started_ms, current_sender, kind="text")
+                completed_any = True
+            continue
+
         m_saved = SAVED_FILE_RE.match(clean)
         if m_saved:
+            skip_duplicate_url_text = False
             saved_path = Path(m_saved.group(1).strip())
             if saved_path.exists():
                 notify_handle(saved_path, transfer_started_ms, current_sender)
@@ -312,8 +338,9 @@ def main() -> int:
         if m_url:
             url = m_url.group(1).strip()
             saved_link = save_url_file(out_dir, url)
+            skip_duplicate_url_text = True
             if saved_link:
-                notify_handle(saved_link, transfer_started_ms, current_sender)
+                notify_handle(saved_link, transfer_started_ms, current_sender, kind="url")
                 completed_any = True
             continue
 

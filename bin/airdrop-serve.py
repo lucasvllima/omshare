@@ -161,6 +161,43 @@ MODEL = validate_model(args.model if args.model is not None else _cfg.get('model
 _outdir = args.outdir if args.outdir is not None else _cfg.get('download_dir', os.path.join(pwd.getpwuid(os.getuid()).pw_dir, 'Downloads'))
 # Resolved once; never chdir -- cwd is process-global and the server is threaded.
 DEST = validate_download_dir(_outdir)
+
+# Where `omshare handle` lives: beside us, in the same bin/.
+OMSHARE_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'omshare')
+
+
+def notify_handle(path, sender='', kind='', started_ms=None):
+    """Hand a stored arrival to `omshare handle`, which owns what happens next.
+
+    Never raises and never blocks the transfer: a receiver that dies because a
+    notification failed loses the file it just stored. Call it only after the
+    sender has its answer.
+    """
+    try:
+        if not os.access(OMSHARE_BIN, os.X_OK):
+            return
+        # --no-clipboard: `omdrop watch` already copies AirDrop arrivals, so
+        # this call is for the Received drawer's record and the chime only.
+        cmd = [str(OMSHARE_BIN), 'handle', str(path), '--protocol', 'airdrop',
+               '--no-clipboard']
+        if started_ms:
+            cmd.extend(['--started', str(int(started_ms))])
+        if sender:
+            cmd.extend(['--sender', str(sender)[:120]])
+        if kind:
+            cmd.extend(['--kind', kind])
+        # Never DEVNULL stderr here. It hid a handler that was dying on an
+        # unwritable state directory, so three AirDrop transfers landed in
+        # ~/Downloads and were recorded nowhere, with not one line to say so.
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, text=True, timeout=20)
+        if res.returncode != 0:
+            logging.warning('omshare handle %s exited %d: %s', path,
+                            res.returncode, (res.stderr or '').strip()[:400])
+        elif res.stderr and res.stderr.strip():
+            logging.warning('omshare handle %s: %s', path, res.stderr.strip()[:400])
+    except Exception as e:
+        logging.warning('could not hand %s to omshare: %r', path, e)
 MAX_RECEIVE_PERCENT = validate_receive_percent(
     args.max_receive_percent if args.max_receive_percent is not None
     else _cfg.get('max_receive_percent', DEFAULT_MAX_RECEIVE_PERCENT))
@@ -1085,6 +1122,10 @@ class Handler(BaseHTTPRequestHandler):
         listing = '; '.join(
             f"{d.get('FileName')} {d.get('FileType')} {d.get('FileSize')}B"
             for d in (f if isinstance(f, dict) else {} for f in files[:MAX_ARCHIVE_MEMBERS]))
+        sender_name = ask.get('SenderComputerName')
+        self._ask_sender = sender_name if isinstance(sender_name, str) else ''
+        self._ask_started = int(time.time() * 1000)
+        stored_links = []
         logging.info('ask from %s (%s): type %s, %d item(s): %s',
                      ask.get('SenderComputerName'), ask.get('SenderModelName'),
                      ','.join(ask.get('TransferType') or {}) or '?', len(files),
@@ -1147,7 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
             # after the lock is released, so a slow peer cannot hold it.
             if urls:
                 with LINKS_LOCK:
-                    refused = self.store_links(urls)
+                    refused = self.store_links(urls, stored_links)
                 if refused:
                     self.reject(507, refused)
                     return
@@ -1159,6 +1200,9 @@ class Handler(BaseHTTPRequestHandler):
         }, fmt=plistlib.FMT_BINARY)
         write_debug(resp, 'receive_ask_response.plist')
         self.answer(resp)
+        for name in stored_links:
+            notify_handle(os.path.join(DEST, name), sender=self._ask_sender,
+                          kind='url', started_ms=self._ask_started)
         # A links Ask is the whole transfer; every other kind is followed by
         # an Upload on this connection.
         if 'links' not in (ask.get('TransferType') or {}):
@@ -1166,10 +1210,12 @@ class Handler(BaseHTTPRequestHandler):
             self.request.settimeout(UPLOAD_WAIT_SECONDS)
 
     @staticmethod
-    def store_links(urls):
+    def store_links(urls, stored_out=None):
         """Store urls if they fit the receive budget an upload gets, so links
         cannot fill the disk past what a file transfer may. Returns None, or
-        why the Ask is refused (507). Call with LINKS_LOCK held."""
+        why the Ask is refused (507). Call with LINKS_LOCK held. Appends each
+        stored name to stored_out, for the caller to notify once the lock and
+        the answer are both out of the way."""
         need = sum(len(link_shortcut(url)) + LINK_FILE_ALLOWANCE for url in urls)
         try:
             budget = ReceiveBudget(DEST, MAX_RECEIVE_PERCENT)
@@ -1187,6 +1233,8 @@ class Handler(BaseHTTPRequestHandler):
                 # Answering 200 would tell the sender a lost link arrived.
                 return f'storage failed: {e}'
             logging.info('link stored as %s -> %s', stored, url)
+            if stored_out is not None:
+                stored_out.append(stored)
         return None
 
     def handle_upload(self):
@@ -1273,6 +1321,13 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if ended_early:
             self.drain_before_close()
+        # The arrival is only an arrival once Omshare knows about it. `kind` is
+        # left to `omshare handle`, which looks at the stored file: it is what
+        # decides text from image from plain file, and duplicating that guess
+        # here would be a second, divergent answer.
+        for name in written:
+            notify_handle(os.path.join(DEST, name), sender=getattr(self, '_ask_sender', ''),
+                          started_ms=getattr(self, '_ask_started', None))
 
     def drain_before_close(self):
         """Read what the sender still has in flight before closing.

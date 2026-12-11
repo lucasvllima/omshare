@@ -507,7 +507,7 @@ Panel {
   // What the radio side says is wrong, in words rather than a token.
   readonly property string reasonText: {
     switch (blockedReason) {
-    case "no_awdl0":   return "The AWDL interface is missing. The Wi-Fi driver needs loading."
+    case "no_awdl0":   return "AirDrop's radio has no address to receive on."
     // The retry advice this used to carry was disproved by five identical
     // failures: parked-with-a-template-loaded cannot be cleared from userspace,
     // so a retry cannot succeed. The CLI's own message names the way out, and
@@ -680,6 +680,7 @@ Panel {
     if (reasonText !== "") return reasonText
     if (!receiving) return strings.t("detail.off")
     if (firewallText !== "") return firewallText
+    if (awdlBlockText !== "") return awdlBlockText
     if (visibility === 0) return strings.t("detail.notAdvertising")
     if (visibility === -1) return strings.t("detail.unknownVisibility")
     return visibleText
@@ -947,6 +948,7 @@ Panel {
       var p = namedPeers[k]
       if (p.mac in want) peerRows.append({ mac: p.mac, name: want[p.mac], protocol: wantProto[p.mac] })
     }
+    if (namedPeers.length > 0 && root.opened) root.refreshClipboard()
   }
 
   function mergePeers(list) {
@@ -999,9 +1001,38 @@ Panel {
 
   function openRadar() {
     radarOpen = !radarOpen
+    if (radarOpen) refreshClipboard()
     // Scanning is what a window does, so opening the radar on a machine that
     // is off opens one, for as long as the slider says.
     if (radarOpen && usable && !receiving && !busy) toggleOmdrop()
+  }
+
+  property bool clipboardAvailable: false
+  property string clipboardKind: "empty"
+  property string clipboardSummary: ""
+
+  function refreshClipboard() {
+    if (!clipboardInfoProc.running) clipboardInfoProc.running = true
+  }
+
+  Process {
+    id: clipboardInfoProc
+    command: [root.cli, "clipboard-info", "--json"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        try {
+          var cb = JSON.parse(text)
+          root.clipboardAvailable = !!cb.has_content
+          root.clipboardKind = cb.kind || "empty"
+          root.clipboardSummary = cb.summary || ""
+        } catch (e) {
+          root.clipboardAvailable = false
+          root.clipboardKind = "empty"
+          root.clipboardSummary = ""
+        }
+      }
+    }
   }
 
   Process {
@@ -1247,6 +1278,21 @@ Panel {
     root.close()   // out of the chooser's way; back when it answers
   }
 
+  function sendClipboardTo(mac) {
+    if (sendProc.running || !clipboardAvailable) return
+    var named = peers.filter(function(p) { return p.mac === mac })
+    sendingTo = mac
+    sendingName = named.length ? named[0].name : ""
+    sendStatus = strings.t("send.sendingClipboard")
+    sendChosen = true
+    sendFailed = false
+    sendDone = false
+    sendingFile = ""
+    sendClose.stop()
+    sendProc.command = [root.cli, "send", "--clipboard", "--to", mac]
+    sendProc.running = true
+  }
+
   Process {
     id: sendProc
     stdout: SplitParser {
@@ -1348,6 +1394,12 @@ Panel {
   // the radio is up and advertising. doctor is asked again each time Omdrop
   // turns on, and its firewall item shown while receiving.
   property string firewallText: ""
+  // The other blocker a working panel cannot see: driver installed, interface
+  // present, firmware fine, and AirDrop dead because NetworkManager holds
+  // awdl0 and so it has no link-local. Quick Share is unaffected, so this must
+  // never make the panel unusable -- it is named, with a button, and nothing
+  // more.
+  property string awdlBlockText: ""
   Process {
     id: doctorProc
     command: [root.cli, "doctor", "--json"]
@@ -1364,11 +1416,19 @@ Panel {
           })
           var firewall = missing.filter(function(m) { return m.id === "firewall" })
           root.firewallText = firewall.length ? firewall[0].say : ""
+          // Two halves of the same failure -- NetworkManager holding awdl0, and
+          // the addrgenmode it leaves behind once released -- and one button
+          // repairs either, so they share a slot.
+          var awdlNm = missing.filter(function(m) {
+            return m.id === "awdl-nm" || m.id === "awdl-addrgen"
+          })
+          root.awdlBlockText = awdlNm.length ? awdlNm[0].say : ""
           root.offerBackend = offers.length ? offers[0].id : ""
         } catch (e) {
           root.doctorText = ""
           root.driverInstallable = false
           root.firewallText = ""
+          root.awdlBlockText = ""
           root.offerBackend = ""
         }
       }
@@ -1383,7 +1443,7 @@ Panel {
     onExited: {
       root.doctorText = ""
       // The terminal has closed; a rule added there clears the item.
-      if (root.firewallText !== "" && !doctorProc.running) doctorProc.running = true
+      if ((root.firewallText !== "" || root.awdlBlockText !== "") && !doctorProc.running) doctorProc.running = true
       root.refreshStatus()
     }
   }
@@ -1507,6 +1567,7 @@ Panel {
     if (opened) {
       shownSince = seenUntil
       refreshReceived()
+      refreshClipboard()
     }
     if (!opened && !pickingDir) {
       receivedOpen = false
@@ -1593,6 +1654,8 @@ Panel {
       onTextKey: function(t) {
         if (t === "d" || t === "D") root.toggleOmdrop()
         else if (t === "n" || t === "N") root.openRadar()
+        else if ((t === "c" || t === "C") && root.cursorTarget.indexOf("peer:") === 0)
+          root.sendClipboardTo(root.cursorTarget.substring(5))
       }
 
       ConfirmDialog {
@@ -1661,11 +1724,14 @@ Panel {
           Button {
             readonly property bool firewall: !root.driverInstallable && root.usable
                                              && root.receiving && root.firewallText !== ""
-            readonly property bool extraOffer: !root.driverInstallable && !firewall && root.usable
-                                               && root.offerBackend !== ""
+            readonly property bool awdlBlock: !root.driverInstallable && !firewall && root.usable
+                                              && root.awdlBlockText !== ""
+            readonly property bool extraOffer: !root.driverInstallable && !firewall && !awdlBlock
+                                               && root.usable && root.offerBackend !== ""
             x: root.textColumn
-            visible: root.driverInstallable || firewall || extraOffer
+            visible: root.driverInstallable || firewall || awdlBlock || extraOffer
             text: firewall ? strings.t("button.addFirewall")
+                           : awdlBlock ? strings.t("button.releaseAwdl")
                            : extraOffer ? strings.t("button.installExtraBackend").arg(
                                root.offerBackend === "quickshare" ? strings.t("protocol.quickshare") : strings.t("protocol.airdrop"))
                            : strings.t("button.installBackends")
@@ -1828,7 +1894,9 @@ Panel {
                     anchors.centerIn: parent
                     visible: arrivalThumb.status !== Image.Ready
                     textFormat: Text.PlainText
-                    text: "\uDB80\uDE14"
+                    text: arrivalRow.modelData.kind === "url" ? "\uDB80\uDF37"
+                          : arrivalRow.modelData.kind === "text" ? "\uDB80\uDD4D"
+                          : "\uDB80\uDE14"
                     color: root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.icon
@@ -2265,13 +2333,14 @@ Panel {
 
       Item {
         width: parent.width
-        implicitHeight: nameText.implicitHeight
+        implicitHeight: Math.max(nameText.implicitHeight, clipButton.visible ? clipButton.height : 0)
 
         Text {
           id: nameText
           anchors.left: parent.left
-          anchors.right: macText.left
-          anchors.rightMargin: Style.space(8)
+          anchors.right: clipButton.visible ? clipButton.left : macText.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
           text: row.peer.name || row.peer.mac
           color: root.foreground
@@ -2279,6 +2348,47 @@ Panel {
           font.pixelSize: Style.font.body
           font.bold: row.target
           elide: Text.ElideRight
+        }
+
+        Rectangle {
+          id: clipButton
+          visible: root.clipboardAvailable && !sendProc.running
+          anchors.right: macText.visible ? macText.left : parent.right
+          anchors.rightMargin: macText.visible ? Style.space(8) : 0
+          anchors.verticalCenter: parent.verticalCenter
+          width: Style.space(24)
+          height: Style.space(22)
+          radius: Style.space(6)
+          color: clipMouse.containsMouse
+                 ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                 : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
+          border.width: 1
+          border.color: clipMouse.containsMouse
+                        ? Commons.Color.accent
+                        : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: "\uDB80\uDD4C"
+            color: clipMouse.containsMouse ? Commons.Color.accent : root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.icon
+          }
+
+          MouseArea {
+            id: clipMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: root.sendClipboardTo(row.peer.mac)
+          }
+
+          PanelToolTip {
+            visible: clipMouse.containsMouse
+            text: root.plain(strings.t("send.clipboardTooltip").arg(row.peer.name || row.peer.mac).arg(root.clipboardSummary))
+            fontFamily: root.fontFamily
+          }
         }
 
         Text {

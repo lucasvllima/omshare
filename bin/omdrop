@@ -3400,6 +3400,12 @@ copy_to_clipboard() {
       else
         printf '%s' "$f" | launch wl-copy
       fi ;;
+    *.txt)
+      if [[ -f "$f" ]] && (( $(wc -c < "$f" 2>/dev/null || echo 999999) <= 262144 )); then
+        launch wl-copy --type "text/plain;charset=utf-8" < "$f"
+      else
+        printf '%s' "$f" | launch wl-copy
+      fi ;;
     *)      printf '%s' "$f" | launch wl-copy ;;
   esac
 }

@@ -58,6 +58,12 @@ ProtectHome=read-only
 # needs the matching path added here (deliberate: the unit declares what it may
 # write). `omdrop dir` writes a drop-in that does exactly that.
 ReadWritePaths=%h/Downloads %h/.omdrop
+# Omshare's arrival record, which the Received drawer reads. StateDirectory
+# creates it and makes it writable, which ReadWritePaths alone would not: the
+# path has to exist before the unit starts. Without this the receiver stored
+# the file and `omshare handle` then died on a read-only home, so AirDrop
+# transfers never reached the drawer at all.
+StateDirectory=omshare
 # Opt-in protocol dumps (OMDROP_DEBUG=1) go to the runtime directory, never the
 # home directory: they can carry validation records. `-`: absent unless used.
 ReadWritePaths=-%t/omdrop/debug
