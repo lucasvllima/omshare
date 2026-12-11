@@ -66,6 +66,28 @@ omshare doctor                     # Check backend and firewall readiness
 
 ---
 
+## Remove
+
+To stop active receivers, remove optional services/firewall rules, and uninstall the plugin:
+
+```bash
+~/.config/omarchy/plugins/io.github.lucasvllima.omshare/bin/omshare off
+systemctl --user disable --now omshare-quickshare.service 2>/dev/null || true
+rm -f ~/.config/systemd/user/omshare-quickshare.service ~/.local/bin/omshare
+sudo ufw delete allow 45333/tcp 2>/dev/null || true
+omarchy plugin remove io.github.lucasvllima.omshare
+```
+
+If you also installed the optional backends and wish to remove them:
+
+```bash
+rm -f ~/.local/bin/quickshare
+sudo pacman -R brcmfmac-awdl-dkms 2>/dev/null || true
+rm -rf ~/.config/omshare ~/.local/state/omshare
+```
+
+---
+
 ## Tests
 
 All tests run completely offline without touching systemd or live Wi-Fi/Bluetooth radios:

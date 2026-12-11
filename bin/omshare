@@ -13,6 +13,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -28,6 +29,13 @@ PROJ = SELF.parent.parent
 PANEL_IPC_ID = "io.github.lucasvllima.omshare"
 QS_UNIT = "omshare-quickshare.service"
 WINDOW_UNIT = "omshare-window"
+QUICKSHARE_REPO = "https://github.com/amitpadhan525/quickshare-cli.git"
+QUICKSHARE_COMMIT = "c056460636b46b93e2d6d0c46926cf7823e38090"
+AWDL_REPO = "https://github.com/netmojo-systems/omdrop-awdl.git"
+AWDL_COMMIT = "59090897cc36ba16cb884efd64db15115b7a0320"
+AWDL_PKG = "brcmfmac-awdl-dkms"
+AWDL_MIN_VER = "0.11.0"
+AIRDROP_RECEIVER_PKGS = ["python-libarchive-c", "keyutils"]
 
 QS_DISCOVER_RE = re.compile(
     r"^\s*(.+?)\s+\[(BLE/L2CAP|BLE/GATT|Wi-Fi|Unknown)\]\s+type=(\S+)\s+id=(\S+)\s+target=(.+?)\s*$"
@@ -1326,22 +1334,91 @@ def cmd_senders(args: list[str]) -> int:
     return rc
 
 
+def install_airdrop_backend_interactive() -> None:
+    missing_pkgs = [
+        pkg
+        for pkg in AIRDROP_RECEIVER_PKGS
+        if subprocess.run(["pacman", "-Qi", pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+    ]
+    if missing_pkgs:
+        print(f"\n[•] Installing AirDrop receiver dependencies ({' '.join(missing_pkgs)})...")
+        subprocess.call(["sudo", "pacman", "-S", "--needed", "--asdeps", *missing_pkgs])
+
+    discoverable = Path("/usr/lib/omdrop/omdrop-discoverable")
+    if not discoverable.is_file():
+        # Check if pacman repository already provides brcmfmac-awdl-dkms >= AWDL_MIN_VER
+        repo_info = subprocess.run(
+            ["pacman", "-Si", AWDL_PKG],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        use_repo_pkg = False
+        if repo_info.returncode == 0:
+            for line in repo_info.stdout.splitlines():
+                if line.strip().startswith("Version"):
+                    ver = line.split(":", 1)[1].strip()
+                    vc = subprocess.run(["vercmp", ver, AWDL_MIN_VER], capture_output=True, text=True)
+                    if vc.returncode == 0 and int((vc.stdout or "0").strip() or "0") >= 0:
+                        use_repo_pkg = True
+                    break
+
+        if use_repo_pkg:
+            print(f"\n[•] Installing {AWDL_PKG} from package repository...")
+            subprocess.call(["sudo", "pacman", "-S", "--needed", AWDL_PKG])
+        else:
+            cache_base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+            src_dir = cache_base / "omdrop" / "omdrop-awdl"
+            src_dir.parent.mkdir(parents=True, exist_ok=True)
+            print(f"\n[•] Building omdrop-awdl pinned commit {AWDL_COMMIT[:12]}...")
+            if (src_dir / ".git").is_dir():
+                rc = subprocess.call(["git", "-C", str(src_dir), "fetch", "--quiet", "origin", AWDL_COMMIT])
+            else:
+                if src_dir.exists():
+                    shutil.rmtree(src_dir)
+                src_dir.mkdir(parents=True, exist_ok=True)
+                subprocess.call(["git", "-C", str(src_dir), "init", "--quiet"])
+                rc = subprocess.call(["git", "-C", str(src_dir), "fetch", "--depth", "1", AWDL_REPO, AWDL_COMMIT])
+            if rc == 0:
+                rc = subprocess.call(["git", "-C", str(src_dir), "checkout", "--detach", AWDL_COMMIT])
+            if rc == 0:
+                head = subprocess.run(
+                    ["git", "-C", str(src_dir), "rev-parse", "HEAD"], capture_output=True, text=True
+                ).stdout.strip()
+                if head == AWDL_COMMIT:
+                    subprocess.call(["makepkg", "--dir", str(src_dir), "-si"])
+                else:
+                    print("[!] Commit verification failed for omdrop-awdl.")
+
+    if ufw_blocks_port(8771, ipv6_awdl=True):
+        print("\n[•] Adding UFW rule for Apple AirDrop (awdl0 TCP 8771)...")
+        subprocess.call([omdrop_bin(), "firewall", "install"])
+
+
 def cmd_setup_interactive(_args: list[str]) -> int:
     print("=== Omshare Backend Setup (Quick Share + AirDrop) ===\n")
     qs_bin = find_quickshare()
     if qs_bin:
         print(f"[✓] Quick Share backend found at {qs_bin}")
     else:
-        print("[•] Building & installing quickshare-cli (Android & Windows Quick Share)...")
+        print(f"[•] Building & installing quickshare-cli (pinned commit {QUICKSHARE_COMMIT[:12]})...")
         if not shutil.which("cargo"):
             print("    Rust/cargo is required to build quickshare-cli. Installing rust via pacman...")
             subprocess.run(["sudo", "pacman", "-S", "--needed", "rust", "protobuf", "pkgconf"])
         with tempfile.TemporaryDirectory(prefix="omshare-qs-build-") as tmp:
-            rc = subprocess.call(
-                ["git", "clone", "--depth", "1", "https://github.com/amitpadhan525/quickshare-cli.git", tmp]
-            )
+            subprocess.call(["git", "-C", tmp, "init", "--quiet"])
+            rc = subprocess.call(["git", "-C", tmp, "fetch", "--depth", "1", QUICKSHARE_REPO, QUICKSHARE_COMMIT])
             if rc == 0:
+                rc = subprocess.call(["git", "-C", tmp, "checkout", "--detach", QUICKSHARE_COMMIT])
+            head = (
+                subprocess.run(["git", "-C", tmp, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+                if rc == 0
+                else ""
+            )
+            if rc == 0 and head == QUICKSHARE_COMMIT:
                 rc = subprocess.call(["cargo", "build", "--release", "--bin", "quickshare"], cwd=tmp)
+            else:
+                rc = 1
             if rc == 0:
                 dest_dir = Path.home() / ".local" / "bin"
                 dest_dir.mkdir(parents=True, exist_ok=True)
@@ -1360,11 +1437,14 @@ def cmd_setup_interactive(_args: list[str]) -> int:
     if ad_installed:
         print("[✓] Apple AirDrop radio backend is installed.")
         if ufw_blocks_port(8771, ipv6_awdl=True):
-            subprocess.call([omdrop_bin(), "firewall", "add"])
+            subprocess.call([omdrop_bin(), "firewall", "install"])
     elif has_apple_awdl_hardware():
         ans = input("\nApple Broadcom Wi-Fi detected. Also install AirDrop support (omdrop-awdl)? [Y/n]: ").strip().lower()
         if ans in ("", "y", "yes"):
-            subprocess.call([omdrop_bin(), "setup"])
+            install_airdrop_backend_interactive()
+            ad_after = run_omdrop_status()
+            if ad_after and ad_after.get("visible") is not None:
+                print("\n[✓] Apple AirDrop backend is ready!")
 
     panel_refresh()
     input("\nSetup finished. Press Enter to close...")
@@ -1372,8 +1452,14 @@ def cmd_setup_interactive(_args: list[str]) -> int:
 
 
 def cmd_install_backends(_args: list[str]) -> int:
+    if shutil.which("omarchy-launch-floating-terminal-with-presentation"):
+        cmd_str = f"{shlex.quote(str(SELF))} setup-interactive"
+        subprocess.Popen(
+            ["omarchy-launch-floating-terminal-with-presentation", cmd_str],
+            start_new_session=True,
+        )
+        return 0
     for launcher in (
-        ["omarchy-launch-floating-terminal-with-presentation", str(SELF), "setup-interactive"],
         ["xdg-terminal-exec", str(SELF), "setup-interactive"],
         ["ghostty", "-e", str(SELF), "setup-interactive"],
         ["alacritty", "-e", str(SELF), "setup-interactive"],

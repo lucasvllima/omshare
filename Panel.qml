@@ -41,7 +41,10 @@ Panel {
   // The bar sizes each slot from its item's implicitWidth. Ui/Panel does not
   // provide one, so without this the slot is zero-wide: the widget loads, runs
   // and reports healthy, and paints nothing. Every built-in bar widget sets it.
-  implicitWidth: button.implicitWidth
+  readonly property bool vertical: bar ? !!bar.vertical : false
+  readonly property int barSize: bar ? (bar.barSize || 0) : 0
+
+  implicitWidth: root.vertical && root.barSize > 0 ? root.barSize : button.implicitWidth
   implicitHeight: button.implicitHeight
 
   component RadarMark: Item {
