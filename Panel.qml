@@ -947,6 +947,7 @@ Panel {
       var p = namedPeers[k]
       if (p.mac in want) peerRows.append({ mac: p.mac, name: want[p.mac], protocol: wantProto[p.mac] })
     }
+    if (namedPeers.length > 0 && root.opened) root.refreshClipboard()
   }
 
   function mergePeers(list) {
@@ -1875,8 +1876,8 @@ Panel {
                     anchors.centerIn: parent
                     visible: arrivalThumb.status !== Image.Ready
                     textFormat: Text.PlainText
-                    text: arrivalRow.modelData.kind === "url" ? "\u{F0337}"
-                          : arrivalRow.modelData.kind === "text" ? "\u{F014D}"
+                    text: arrivalRow.modelData.kind === "url" ? "\uDB80\uDF37"
+                          : arrivalRow.modelData.kind === "text" ? "\uDB80\uDD4D"
                           : "\uDB80\uDE14"
                     color: root.dim
                     font.family: root.fontFamily
@@ -2335,18 +2336,24 @@ Panel {
           id: clipButton
           visible: root.clipboardAvailable && !sendProc.running
           anchors.right: macText.visible ? macText.left : parent.right
-          anchors.rightMargin: macText.visible ? Style.space(6) : 0
+          anchors.rightMargin: macText.visible ? Style.space(8) : 0
           anchors.verticalCenter: parent.verticalCenter
-          width: Style.space(22)
-          height: width
-          radius: Style.space(5)
-          color: clipMouse.containsMouse ? Style.hoverFillFor(root.foreground, Commons.Color.accent) : "transparent"
+          width: Style.space(24)
+          height: Style.space(22)
+          radius: Style.space(6)
+          color: clipMouse.containsMouse
+                 ? Style.hoverFillFor(root.foreground, Commons.Color.accent)
+                 : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
+          border.width: 1
+          border.color: clipMouse.containsMouse
+                        ? Commons.Color.accent
+                        : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.18)
 
           Text {
             anchors.centerIn: parent
             textFormat: Text.PlainText
-            text: "\u{F014C}"
-            color: clipMouse.containsMouse ? Commons.Color.accent : root.note
+            text: "\uDB80\uDD4C"
+            color: clipMouse.containsMouse ? Commons.Color.accent : root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.icon
           }
