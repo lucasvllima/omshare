@@ -46,6 +46,34 @@ If UFW is enabled with a default-drop incoming policy, Omshare checks and offers
 - **Quick Share (Wi-Fi LAN):** `sudo ufw allow 45333/tcp comment "Omshare Quick Share receiver"`
 - **AirDrop (`awdl0` link-local IPv6):** `sudo ufw allow in on awdl0 from fe80::/10 to fe80::/10 port 8771 proto tcp comment "Omdrop AirDrop receiver"`
 
+### Troubleshooting: sending to an Android phone fails, then works
+
+Android advertises Quick Share over Bluetooth LE from a **resolvable private address** and
+rotates it every few minutes. Discovery reads one address, the dial reaches it after it has
+already changed, and the send dies before the phone ever shows a prompt:
+
+```
+couldn't establish a live L2CAP channel to 30:07:D8:3A:2E:98
+Z Fold7 de Lucas is no longer advertising over BLE
+```
+
+Omshare retries that dial up to three times, which clears it in practice. The retry is
+deliberately narrow: it fires only while nothing has reached the phone's screen, and never
+after the prompt appeared, after bytes moved, or after the transfer was declined — asking twice
+for one send is worse than failing.
+
+Two things make it reliable rather than merely likely:
+
+- **Put both devices on the same Wi-Fi.** Discovery then finds the phone as `[Wi-Fi]` with a
+  stable `ip:port` target instead of `[BLE/L2CAP]`, and there is no address to lose.
+- **Keep the Quick Share screen in the foreground** on the phone while sending. Android stops
+  advertising as visible when it goes to the background.
+
+Check which transport is in play with `omshare peers` — the `transport` column reads `Wi-Fi`
+or `BLE/L2CAP`.
+
+---
+
 ### Troubleshooting: Quick Share works but no AirDrop devices appear
 
 AirDrop is carried entirely over the IPv6 **link-local** address of `awdl0` — it is the only

@@ -45,6 +45,37 @@ QS_DISCOVER_RE = re.compile(
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
 QS_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
+# A Quick Share send to an Android phone can fail before the phone ever hears
+# about it. Android advertises over BLE from a resolvable private address and
+# rotates it every few minutes: discovery reads one address, the dial reaches it
+# after it has already changed, and the transfer dies in the BLE dial with
+# "couldn't establish a live L2CAP channel" or "no longer advertising over BLE".
+# Measured on 2026-12-11 against one phone: three addresses in a few minutes,
+# a file send that failed once and succeeded on the second try, and a clipboard
+# send that failed three times over BLE and went through immediately once the
+# same phone was found over Wi-Fi, where the target is a stable IP.
+#
+# So retry -- but only the failure above, and only while nothing has reached the
+# phone's screen. A retry after they were asked would ask them a second time for
+# one send, and a retry after they declined would badger someone into accepting
+# what they refused. Those are worse than the failure.
+QS_SEND_ATTEMPTS = 3
+# The phone re-advertises on its own cycle, so a retry that fires instantly
+# tends to reach the same dead address. Overridable so the tests do not sleep.
+try:
+    QS_RETRY_PAUSE_SECONDS = float(os.environ.get("OMSHARE_QS_RETRY_PAUSE", "2"))
+except ValueError:
+    QS_RETRY_PAUSE_SECONDS = 2.0
+QS_TRANSIENT_SEND_RE = re.compile(
+    r"l2cap"
+    r"|no longer advertising"
+    r"|gatt"
+    r"|timed out|timeout"
+    r"|transfer failed or disconnected"
+    r"|connection reset"
+    r"|no discovered|not found|no quick share",
+    re.I,
+)
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
 
@@ -1354,74 +1385,106 @@ def cmd_send(args: list[str]) -> int:
                 *qs_extra_args,
                 *files,
             ]
-            child = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
+            def run_qs_send() -> tuple[int, str, bool, bool, bool]:
+                """One attempt: (exit code, last error line, bytes moved,
+                they were asked, they declined)."""
+                child = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
 
-            def forward_term(signum: int, _frame: object) -> None:
-                if child.poll() is None:
-                    try:
-                        child.terminate()
-                    except ProcessLookupError:
-                        pass
-                for tf in temp_files:
-                    tf.unlink(missing_ok=True)
-                sys.exit(130)
+                def forward_term(signum: int, _frame: object) -> None:
+                    if child.poll() is None:
+                        try:
+                            child.terminate()
+                        except ProcessLookupError:
+                            pass
+                    for tf in temp_files:
+                        tf.unlink(missing_ok=True)
+                    sys.exit(130)
 
-            signal.signal(signal.SIGTERM, forward_term)
-            signal.signal(signal.SIGINT, forward_term)
+                signal.signal(signal.SIGTERM, forward_term)
+                signal.signal(signal.SIGINT, forward_term)
 
-            last_pct = -1
-            last_err = ""
-            assert child.stdout is not None
-            while True:
-                chunk: list[str] = []
+                last_pct = -1
+                last_err = ""
+                moved = False
+                asked = False
+                declined = False
+                assert child.stdout is not None
                 while True:
-                    ch = child.stdout.read(1)
-                    if not ch:
+                    chunk: list[str] = []
+                    while True:
+                        ch = child.stdout.read(1)
+                        if not ch:
+                            break
+                        chunk.append(ch)
+                        if ch in ("\n", "\r"):
+                            break
+                    if not chunk:
                         break
-                    chunk.append(ch)
-                    if ch in ("\n", "\r"):
-                        break
-                if not chunk:
-                    break
-                line = ANSI_RE.sub("", "".join(chunk)).strip()
-                if not line:
-                    continue
-                m_pct = QS_PCT_RE.search(line)
-                if m_pct:
-                    pct = int(float(m_pct.group(1)))
-                    if pct != last_pct and (pct % 5 == 0 or pct >= 99):
-                        last_pct = pct
-                        print(f"Sending {label} ({pct}%)...", flush=True)
-                    continue
-                low = line.lower()
-                if "scanning for devices" in low or "connecting" in low:
-                    print(f"Connecting to {qs_id}...", flush=True)
-                elif "waiting" in low or "pin" in low or "consent" in low or "accept" in low:
-                    print("Waiting for them to accept...", flush=True)
-                elif "complete" in low or "finished" in low or "sent" in low:
-                    print(f"Sent {label}", flush=True)
-                elif (
-                    "error" in low
-                    or "failed" in low
-                    or "declined" in low
-                    or "rejected" in low
-                    or "no quick share" in low
-                    or "no discovered" in low
-                ):
-                    last_err = line
+                    line = ANSI_RE.sub("", "".join(chunk)).strip()
+                    if not line:
+                        continue
+                    m_pct = QS_PCT_RE.search(line)
+                    if m_pct:
+                        pct = int(float(m_pct.group(1)))
+                        moved = True
+                        if pct != last_pct and (pct % 5 == 0 or pct >= 99):
+                            last_pct = pct
+                            print(f"Sending {label} ({pct}%)...", flush=True)
+                        continue
+                    low = line.lower()
+                    if "scanning for devices" in low or "connecting" in low:
+                        print(f"Connecting to {qs_id}...", flush=True)
+                    elif "waiting" in low or "pin" in low or "consent" in low or "accept" in low:
+                        asked = True
+                        print("Waiting for them to accept...", flush=True)
+                    elif "complete" in low or "finished" in low or "sent" in low:
+                        print(f"Sent {label}", flush=True)
+                    elif (
+                        "error" in low
+                        or "failed" in low
+                        or "declined" in low
+                        or "rejected" in low
+                        or "no quick share" in low
+                        or "no discovered" in low
+                    ):
+                        if "declined" in low or "rejected" in low:
+                            declined = True
+                        last_err = line
 
-            rc = child.wait()
-            if rc != 0:
-                sys.stderr.write((last_err or f"Quick Share transfer failed (exit {rc}).") + "\n")
-                return rc
-            print(f"Sent {label}", flush=True)
-            return 0
+                return child.wait(), last_err, moved, asked, declined
+
+            rc, last_err = 1, ""
+            for attempt in range(1, QS_SEND_ATTEMPTS + 1):
+                rc, last_err, moved, asked, declined = run_qs_send()
+                if rc == 0:
+                    print(f"Sent {label}", flush=True)
+                    return 0
+                # Only the dial that never landed. `asked` and `moved` both mean
+                # it did land, and a second attempt would reach a person rather
+                # than a radio.
+                if (
+                    declined
+                    or asked
+                    or moved
+                    or attempt == QS_SEND_ATTEMPTS
+                    or not QS_TRANSIENT_SEND_RE.search(last_err or "")
+                ):
+                    break
+                print(
+                    f"{qs_id} moved before the connection landed; "
+                    f"trying again ({attempt + 1} of {QS_SEND_ATTEMPTS})...",
+                    flush=True,
+                )
+                time.sleep(QS_RETRY_PAUSE_SECONDS)
+
+            sys.stderr.write((last_err or f"Quick Share transfer failed (exit {rc}).") + "\n")
+            return rc
 
         # Delegate AirDrop targets to omdrop.
         if parsed.clipboard:

@@ -500,6 +500,115 @@ elif cmd == "send":
         copied = json.loads(wl_log.read_text(encoding="utf-8"))
         self.assertEqual(copied["text"], "still copied")
 
+    # ---------------------------------------------------------------- send retry
+    #
+    # Android rotates the BLE address it advertises from, so a Quick Share dial
+    # can die before the phone ever hears about the transfer. Retrying that is
+    # right; retrying anything the person already saw is not.
+
+    def _qs_send_env(self, fake: pathlib.Path) -> dict:
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
+        env["XDG_STATE_HOME"] = str(self.xdg_state)
+        env["XDG_RUNTIME_DIR"] = str(self.xdg_run)
+        env["OMSHARE_MOCK_STATE_DIR"] = str(self.mock_state)
+        env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
+        env["OMSHARE_QUICKSHARE"] = str(fake)
+        env["OMSHARE_QS_RETRY_PAUSE"] = "0"
+        return env
+
+    def _counting_qs(self, name: str, body: str) -> tuple[pathlib.Path, pathlib.Path]:
+        """A fake quickshare that records how many times it was invoked."""
+        counter = self.base / f"{name}.count"
+        fake = self.base / name
+        write_executable(
+            fake,
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"c = pathlib.Path({str(counter)!r})\n"
+            "n = int(c.read_text()) + 1 if c.is_file() else 1\n"
+            "c.write_text(str(n))\n"
+            f"{body}\n",
+        )
+        return fake, counter
+
+    def _send_file(self) -> pathlib.Path:
+        f = self.base / "retry-me.txt"
+        f.write_text("payload", encoding="utf-8")
+        return f
+
+    def test_quickshare_send_retries_a_dial_that_never_landed(self) -> None:
+        fake, counter = self._counting_qs(
+            "qs-flaky",
+            "if n == 1:\n"
+            "    print('Error: transfer failed or disconnected')\n"
+            "    sys.exit(1)\n"
+            "print('  retry-me.txt  [####]  100.0%  7 B / 7 B')\n"
+            "print('Transfer complete.')\n",
+        )
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--to", "qs:ab9z", str(self._send_file())],
+            capture_output=True, text=True, env=self._qs_send_env(fake), timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(counter.read_text(), "2", "the dial should have been retried once")
+        self.assertIn("trying again", res.stdout)
+
+    def test_quickshare_send_never_retries_a_decline(self) -> None:
+        # Asking a second time for one send would badger someone into accepting
+        # what they just refused.
+        fake, counter = self._counting_qs(
+            "qs-declined",
+            "print('Error: recipient declined the transfer')\nsys.exit(1)\n",
+        )
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--to", "qs:ab9z", str(self._send_file())],
+            capture_output=True, text=True, env=self._qs_send_env(fake), timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(counter.read_text(), "1", "a decline must not be retried")
+        self.assertIn("declined", res.stderr)
+
+    def test_quickshare_send_never_retries_once_they_were_asked(self) -> None:
+        # The prompt appearing proves the dial landed, so the failure is not the
+        # one retrying fixes -- and a retry would prompt them twice.
+        fake, counter = self._counting_qs(
+            "qs-ignored",
+            "print('Waiting for consent on the other device...')\n"
+            "print('Error: timed out')\nsys.exit(1)\n",
+        )
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--to", "qs:ab9z", str(self._send_file())],
+            capture_output=True, text=True, env=self._qs_send_env(fake), timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(counter.read_text(), "1", "an answered prompt must not be retried")
+
+    def test_quickshare_send_gives_up_after_the_attempt_limit(self) -> None:
+        fake, counter = self._counting_qs(
+            "qs-dead",
+            "print(\"Error: couldn't establish a live L2CAP channel\")\nsys.exit(1)\n",
+        )
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--to", "qs:ab9z", str(self._send_file())],
+            capture_output=True, text=True, env=self._qs_send_env(fake), timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(counter.read_text(), "3", "bounded at three attempts")
+        self.assertIn("L2CAP", res.stderr)
+
+    def test_quickshare_send_does_not_retry_an_unrelated_error(self) -> None:
+        fake, counter = self._counting_qs(
+            "qs-broken",
+            "print('Error: the file could not be read')\nsys.exit(1)\n",
+        )
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--to", "qs:ab9z", str(self._send_file())],
+            capture_output=True, text=True, env=self._qs_send_env(fake), timeout=30,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(counter.read_text(), "1", "only the BLE dial failure is retried")
+
     def test_qml_ui_safety_and_i18n_parity(self) -> None:
         en = json.loads((REPO_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
         pt = json.loads((REPO_ROOT / "i18n" / "pt-BR.json").read_text(encoding="utf-8"))
