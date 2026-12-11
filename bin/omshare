@@ -1,0 +1,1453 @@
+#!/usr/bin/env python3
+"""
+omshare -- Unified AirDrop (Apple) + Quick Share (Android & Windows) CLI for Omarchy.
+
+Built upon Omdrop (https://github.com/netmojo-systems/omdrop-plugin) for Apple AirDrop
+and quickshare-cli / open-quickshare for Android & Windows Quick Share.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+SELF = Path(__file__).resolve()
+PROJ = SELF.parent.parent
+PANEL_IPC_ID = "io.github.lucasvllima.omshare"
+QS_UNIT = "omshare-quickshare.service"
+WINDOW_UNIT = "omshare-window"
+
+QS_DISCOVER_RE = re.compile(
+    r"^\s*(.+?)\s+\[(BLE/L2CAP|BLE/GATT|Wi-Fi|Unknown)\]\s+type=(\S+)\s+id=(\S+)\s+target=(.+?)\s*$"
+)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
+QS_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+
+WINDOW_SECONDS = {
+    "1m": 60,
+    "5m": 300,
+    "10m": 600,
+    "15m": 900,
+    "30m": 1800,
+    "60m": 3600,
+    "1h": 3600,
+}
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg) / "omshare"
+
+
+def state_dir() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(xdg) / "omshare"
+
+
+def runtime_dir() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(xdg) / "omshare"
+
+
+def mock_dir() -> Path | None:
+    val = os.environ.get("OMSHARE_MOCK_STATE_DIR")
+    return Path(val) if val else None
+
+
+def omdrop_bin() -> str:
+    return os.environ.get("OMSHARE_OMDROP") or str(PROJ / "bin" / "omdrop")
+
+
+def find_quickshare() -> str | None:
+    override = os.environ.get("OMSHARE_QUICKSHARE")
+    if override is not None:
+        return override if (override and os.access(override, os.X_OK)) else None
+    candidates = [
+        Path.home() / ".local" / "bin" / "quickshare",
+        Path("/usr/local/bin/quickshare"),
+        Path("/usr/bin/quickshare"),
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return shutil.which("quickshare")
+
+
+def read_manifest_version() -> str:
+    manifest = PROJ / "manifest.json"
+    if manifest.is_file():
+        try:
+            return str(json.loads(manifest.read_text(encoding="utf-8")).get("version") or "0.1.0")
+        except Exception:
+            pass
+    return "0.1.0"
+
+
+def panel_refresh() -> None:
+    if mock_dir() is not None:
+        return
+    if not shutil.which("omarchy-shell"):
+        return
+    try:
+        subprocess.run(
+            ["omarchy-shell", "-q", PANEL_IPC_ID, "refresh"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except Exception:
+        pass
+
+
+def load_settings() -> dict:
+    cfg_file = config_dir() / "settings.json"
+    raw = {}
+    if cfg_file.is_file():
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+
+    default_name = socket.gethostname() or "Omarchy"
+    default_dir = str(Path.home() / "Downloads")
+
+    # Seed from existing airdrop/omdrop config if omshare settings haven't been customized yet.
+    if "name" not in raw or "download_dir" not in raw:
+        airdrop_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "airdrop" / "config.toml"
+        if airdrop_cfg.is_file():
+            try:
+                import tomllib
+
+                ad = tomllib.loads(airdrop_cfg.read_text(encoding="utf-8"))
+                if "name" not in raw and isinstance(ad.get("name"), str) and ad["name"].strip():
+                    raw["name"] = ad["name"].strip()
+                if "download_dir" not in raw and isinstance(ad.get("download_dir"), str) and ad["download_dir"].strip():
+                    raw["download_dir"] = ad["download_dir"].strip()
+            except Exception:
+                pass
+
+    return {
+        "name": str(raw.get("name") or default_name)[:63],
+        "download_dir": str(raw.get("download_dir") or default_dir),
+        "sound": raw.get("sound", True) is not False,
+        "visibility": raw.get("visibility") if raw.get("visibility") in ("everyone", "contacts") else "everyone",
+        "receive_mode": raw.get("receive_mode") if raw.get("receive_mode") in ("auto", "ask") else "auto",
+        "open_links": raw.get("open_links") if raw.get("open_links") in ("always", "never", "contacts") else "never",
+        "send_from": str(raw.get("send_from") or ""),
+    }
+
+
+def save_settings(updates: dict) -> dict:
+    cur = load_settings()
+    cur.update(updates)
+    cdir = config_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".settings.", dir=str(cdir))
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            json.dump(cur, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, cdir / "settings.json")
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    sync_quickshare_config(cur)
+    return cur
+
+
+def sync_quickshare_config(settings: dict) -> None:
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    qs_dir = xdg / "quickshare"
+    qs_file = qs_dir / "config.json"
+    data = {}
+    if qs_file.is_file():
+        try:
+            data = json.loads(qs_file.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    data["device_name"] = settings["name"]
+    data["download_dir"] = settings["download_dir"]
+    data["auto_accept"] = settings["receive_mode"] == "auto" and settings["visibility"] == "everyone"
+    try:
+        qs_dir.mkdir(parents=True, exist_ok=True)
+        qs_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def run_omdrop_status() -> dict | None:
+    ob = omdrop_bin()
+    if not os.access(ob, os.X_OK):
+        return None
+    try:
+        res = subprocess.run(
+            [ob, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return json.loads(res.stdout)
+    except Exception:
+        pass
+    return None
+
+
+def is_quickshare_service_active() -> bool:
+    mdir = mock_dir()
+    if mdir is not None:
+        return (mdir / "qs_active").is_file()
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", QS_UNIT],
+            timeout=2,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def ensure_quickshare_unit() -> None:
+    if mock_dir() is not None:
+        return
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    unit_dir = xdg / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    serve_py = PROJ / "bin" / "quickshare-serve.py"
+    content = (
+        "[Unit]\n"
+        "Description=Omshare Quick Share Receiver (Android & Windows)\n"
+        "Documentation=https://github.com/lucasvllima/omshare\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f'ExecStart=/usr/bin/env python3 "{serve_py}"\n'
+        "Restart=on-failure\n"
+        "RestartSec=2\n"
+        "KillSignal=SIGINT\n"
+        "TimeoutStopSec=8\n"
+    )
+    unit_path = unit_dir / QS_UNIT
+    if not unit_path.is_file() or unit_path.read_text(encoding="utf-8") != content:
+        unit_path.write_text(content, encoding="utf-8")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], timeout=4, check=False)
+
+
+def read_window_state() -> tuple[str, int | None]:
+    wfile = runtime_dir() / "window.json"
+    if not wfile.is_file():
+        return ("off", None)
+    try:
+        data = json.loads(wfile.read_text(encoding="utf-8"))
+        mode = str(data.get("mode") or "forever")
+        exp = data.get("expires_at")
+        if mode == "timed" and isinstance(exp, (int, float)):
+            rem = max(0, int(round(exp - time.time())))
+            return ("timed", rem)
+        return (mode, None)
+    except Exception:
+        return ("forever", None)
+
+
+def write_window_state(mode: str, seconds: int | None) -> None:
+    rdir = runtime_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {"mode": mode, "started_at": time.time()}
+    if seconds is not None:
+        payload["expires_at"] = time.time() + seconds
+    (rdir / "window.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def clear_window_state() -> None:
+    wfile = runtime_dir() / "window.json"
+    try:
+        wfile.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def schedule_window_timer(seconds: int | None) -> None:
+    if mock_dir() is not None:
+        return
+    subprocess.run(
+        ["systemctl", "--user", "stop", f"{WINDOW_UNIT}.timer", f"{WINDOW_UNIT}.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3,
+    )
+    subprocess.run(
+        ["systemctl", "--user", "reset-failed", f"{WINDOW_UNIT}.timer", f"{WINDOW_UNIT}.service"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3,
+    )
+    if seconds is not None and seconds > 0:
+        subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                f"--unit={WINDOW_UNIT}",
+                f"--on-active={seconds}s",
+                "--timer-property=AccuracySec=1s",
+                str(SELF),
+                "off",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            check=False,
+        )
+
+
+def parse_window_arg(arg: str) -> tuple[str, int | None, str]:
+    a = (arg or "10m").strip().lower()
+    if a == "once":
+        return ("once", None, "once")
+    if a in ("forever", "always", "inf"):
+        return ("forever", None, "forever")
+    if a in WINDOW_SECONDS:
+        return ("timed", WINDOW_SECONDS[a], a)
+    m = re.match(r"^(\d+)m$", a)
+    if m:
+        mins = int(m.group(1))
+        if 1 <= mins <= 720:
+            return ("timed", mins * 60, f"{mins}m")
+    raise ValueError(f"Unsupported window duration: {arg}")
+
+
+def has_apple_awdl_hardware() -> bool:
+    if os.environ.get("OMSHARE_HAS_AWDL_HW") is not None:
+        return os.environ["OMSHARE_HAS_AWDL_HW"] == "1"
+    if Path("/sys/module/brcmfmac/parameters/awdl").exists():
+        return True
+    if Path("/sys/module/brcmfmac/parameters/awdl_create_flags").exists():
+        return True
+    try:
+        out = subprocess.run(["lspci", "-nn"], capture_output=True, text=True, timeout=2).stdout
+        if "14e4:" in out.lower() and ("apple" in out.lower() or "4425" in out.lower() or "4433" in out.lower()):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def ufw_blocks_port(port: int, ipv6_awdl: bool = False) -> bool:
+    etc = Path(os.environ.get("OMDROP_UFW_ETC") or "/etc")
+    conf = etc / "ufw" / "ufw.conf"
+    default = etc / "default" / "ufw"
+    rules_file = etc / "ufw" / ("user6.rules" if ipv6_awdl else "user.rules")
+    try:
+        if not conf.is_file() or "ENABLED=yes" not in conf.read_text(encoding="utf-8"):
+            return False
+        if shutil.which("systemctl"):
+            if subprocess.run(["systemctl", "is-active", "--quiet", "ufw.service"], timeout=2).returncode != 0:
+                return False
+        pol = default.read_text(encoding="utf-8")
+        m = re.search(r'^DEFAULT_INPUT_POLICY="?([A-Z]+)"?\s*$', pol, re.M)
+        if not m or m.group(1) not in ("DROP", "REJECT"):
+            return False
+        rules = rules_file.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+    for line in rules.splitlines():
+        if not line.startswith("### tuple ### "):
+            continue
+        parts = line[14:].split(" comment=")[0].split()
+        if len(parts) in (7, 9) and parts[0].split("_")[0] in ("allow", "limit") and parts[1] in ("tcp", "any"):
+            dport = parts[2]
+            if dport == "any" or dport == str(port):
+                return False
+            for rng in dport.split(","):
+                lo, _, hi = rng.partition(":")
+                hi = hi or lo
+                if lo.isdigit() and hi.isdigit() and int(lo) <= port <= int(hi):
+                    return False
+    return True
+
+
+def sender_count() -> int:
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    f = xdg / "omdrop" / "known-senders"
+    if not f.is_file():
+        return 0
+    count = 0
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            count += 1
+    return count
+
+
+def compute_status() -> dict:
+    settings = load_settings()
+    ad = run_omdrop_status()
+    qs_bin = find_quickshare()
+    qs_installed = qs_bin is not None
+    qs_active = is_quickshare_service_active() if qs_installed else False
+
+    ad_installed = ad is not None and ad.get("visible") is not None
+    ad_receiving = bool(ad.get("receiving")) if ad else False
+    ad_visible = ad.get("visible") if ad else None
+    ad_reason = ad.get("reason") if ad else None
+
+    receiving = qs_active or ad_receiving
+    if not qs_installed and not ad_installed:
+        visible: bool | None = None
+    elif qs_active or ad_visible is True:
+        visible = True
+    else:
+        visible = False
+
+    w_mode, w_rem = read_window_state()
+    if not receiving:
+        mode = "off"
+        remaining = None
+    else:
+        mode = w_mode if w_mode != "off" else (str(ad.get("mode")) if ad and ad.get("mode") else "forever")
+        remaining = w_rem if w_rem is not None else (ad.get("remaining") if ad else None)
+
+    # Keep reason empty when Quick Share is actively visible so AirDrop settling doesn't show as a total failure,
+    # while still exposing per-protocol details in `protocols`.
+    reason = None
+    if ad_installed and not qs_installed:
+        reason = ad_reason
+    elif ad_installed and ad_receiving and ad_visible is False and ad_reason not in (None, "", "ok", "stopped", "expired"):
+        reason = ad_reason
+
+    active_protocols: list[str] = []
+    if ad_installed and ad_receiving and ad_visible is True:
+        active_protocols.append("airdrop")
+    if qs_installed and qs_active:
+        active_protocols.append("quickshare")
+
+    installed_protocols: list[str] = []
+    if ad_installed:
+        installed_protocols.append("airdrop")
+    if qs_installed:
+        installed_protocols.append("quickshare")
+
+    return {
+        "receiving": receiving,
+        "visible": visible,
+        "remaining": remaining,
+        "name": settings["name"],
+        "dir": settings["download_dir"],
+        "mode": mode,
+        "reason": reason,
+        "sound": settings["sound"],
+        "visibility": settings["visibility"],
+        "senders": ad.get("senders") if ad and isinstance(ad.get("senders"), int) else sender_count(),
+        "receive_mode": settings["receive_mode"],
+        "open_links": settings["open_links"],
+        "installed_protocols": installed_protocols,
+        "active_protocols": active_protocols,
+        "protocols": {
+            "airdrop": {
+                "installed": ad_installed,
+                "hardware_supported": has_apple_awdl_hardware(),
+                "receiving": ad_receiving,
+                "visible": ad_visible,
+                "reason": ad_reason,
+            },
+            "quickshare": {
+                "installed": qs_installed,
+                "receiving": qs_active,
+                "visible": qs_active if qs_installed else None,
+            },
+        },
+    }
+
+
+def cmd_status(args: list[str]) -> int:
+    st = compute_status()
+    if "--json" in args:
+        print(json.dumps(st))
+        return 0
+    if not st["receiving"]:
+        print("Not receiving")
+        return 0
+    protos = " + ".join(
+        "AirDrop" if p == "airdrop" else "Quick Share" for p in (st["active_protocols"] or st["installed_protocols"])
+    )
+    if st["remaining"] is not None:
+        m, sec = divmod(int(st["remaining"]), 60)
+        win = f"for {m}:{sec:02d}"
+    elif st["mode"] == "once":
+        win = "until one file arrives"
+    else:
+        win = "until you turn it off"
+    print(f'Visible as "{st["name"]}" ({protos}) {win}')
+    return 0
+
+
+def cmd_on(args: list[str]) -> int:
+    win_arg = args[0] if args else "10m"
+    try:
+        mode, secs, norm_arg = parse_window_arg(win_arg)
+    except ValueError as exc:
+        sys.stderr.write(f"omshare: {exc}\n")
+        return 2
+
+    qs_bin = find_quickshare()
+    ad = run_omdrop_status()
+    ad_installed = ad is not None and ad.get("visible") is not None
+
+    if not qs_bin and not ad_installed:
+        sys.stderr.write(
+            "omshare: Neither Quick Share nor an AirDrop radio backend is installed yet. "
+            "Run `omshare install-backends` first.\n"
+        )
+        return 1
+
+    settings = load_settings()
+    sync_quickshare_config(settings)
+    write_window_state(mode, secs)
+    schedule_window_timer(secs)
+
+    errors: list[str] = []
+    started_any = False
+
+    if qs_bin:
+        mdir = mock_dir()
+        if mdir is not None:
+            mdir.mkdir(parents=True, exist_ok=True)
+            (mdir / "qs_active").write_text("1", encoding="utf-8")
+            started_any = True
+        else:
+            ensure_quickshare_unit()
+            res = subprocess.run(
+                ["systemctl", "--user", "restart", QS_UNIT],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                started_any = True
+            else:
+                errors.append((res.stderr or "Could not start Quick Share receiver.").strip())
+
+    if ad_installed:
+        res = subprocess.run(
+            [omdrop_bin(), "on", norm_arg],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if res.returncode == 0:
+            started_any = True
+        else:
+            msg = (res.stderr or res.stdout or "Could not start AirDrop radio.").strip()
+            errors.append(msg)
+
+    panel_refresh()
+    if not started_any:
+        clear_window_state()
+        sys.stderr.write("\n".join(errors) + "\n")
+        return 1
+    if errors:
+        sys.stderr.write("\n".join(errors) + "\n")
+    return 0
+
+
+def cmd_off(_args: list[str]) -> int:
+    schedule_window_timer(None)
+    clear_window_state()
+
+    mdir = mock_dir()
+    if mdir is not None:
+        (mdir / "qs_active").unlink(missing_ok=True)
+    else:
+        subprocess.run(
+            ["systemctl", "--user", "stop", QS_UNIT],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+
+    ad = run_omdrop_status()
+    if ad and ad.get("receiving"):
+        subprocess.run(
+            [omdrop_bin(), "off"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=25,
+        )
+
+    panel_refresh()
+    return 0
+
+
+def cmd_toggle(args: list[str]) -> int:
+    st = compute_status()
+    if st["receiving"]:
+        return cmd_off([])
+    return cmd_on(args)
+
+
+def cmd_doctor(args: list[str]) -> int:
+    st = compute_status()
+    ad_info = st["protocols"]["airdrop"]
+    qs_info = st["protocols"]["quickshare"]
+
+    missing: list[dict[str, str]] = []
+    offers: list[dict[str, str]] = []
+
+    if not qs_info["installed"] and not ad_info["installed"]:
+        if ad_info["hardware_supported"]:
+            missing.append(
+                {
+                    "id": "driver",
+                    "say": "Install the Quick Share (Android/Windows) and AirDrop (Apple) backends to start sharing.",
+                }
+            )
+        else:
+            missing.append(
+                {
+                    "id": "driver",
+                    "say": "Install the Quick Share backend to send and receive files with Android and Windows devices.",
+                }
+            )
+    else:
+        if not qs_info["installed"]:
+            offers.append(
+                {
+                    "id": "quickshare",
+                    "say": "Install quickshare-cli to enable Android & Windows Quick Share alongside AirDrop.",
+                }
+            )
+        if not ad_info["installed"] and ad_info["hardware_supported"]:
+            offers.append(
+                {
+                    "id": "airdrop",
+                    "say": "Apple Wi-Fi hardware detected: install omdrop-awdl to enable Apple AirDrop alongside Quick Share.",
+                }
+            )
+
+    fw_issues: list[str] = []
+    if qs_info["installed"] and ufw_blocks_port(45333, ipv6_awdl=False):
+        fw_issues.append("Quick Share (TCP 45333)")
+    if ad_info["installed"] and ufw_blocks_port(8771, ipv6_awdl=True):
+        fw_issues.append("AirDrop (awdl0 TCP 8771)")
+    if fw_issues:
+        missing.append(
+            {
+                "id": "firewall",
+                "say": f"UFW is blocking incoming connections for {', '.join(fw_issues)}. Click below to add the firewall rule.",
+            }
+        )
+
+    if "--json" in args:
+        print(
+            json.dumps(
+                {
+                    "ready": not any(m["id"] != "firewall" for m in missing),
+                    "missing": missing,
+                    "offers": offers,
+                }
+            )
+        )
+        return 0
+
+    if missing:
+        print("Issues detected:")
+        for m in missing:
+            print(f"  - {m['say']}")
+    else:
+        print("Omshare is ready.")
+    if offers:
+        print("\nOptional backends:")
+        for o in offers:
+            print(f"  - {o['say']}")
+    return 0
+
+
+def parse_quickshare_discover_output(text: str) -> list[dict]:
+    peers: list[dict] = []
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        clean = ANSI_RE.sub("", raw_line)
+        m = QS_DISCOVER_RE.match(clean)
+        if not m:
+            continue
+        name, transport, rtype, eid, _target = m.groups()
+        key = f"qs:{eid.lower()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        clean_name = name.strip()[:255]
+        if clean_name == "<unnamed>":
+            clean_name = f"Android ({eid})"
+        peers.append(
+            {
+                "mac": key,
+                "name": clean_name,
+                "rssi": -52 if transport == "Wi-Fi" else -66,
+                "protocol": "quickshare",
+                "transport": transport,
+                "device_type": rtype,
+            }
+        )
+    return peers
+
+
+def discover_quickshare_peers(force: bool = False) -> list[dict]:
+    qs_bin = find_quickshare()
+    if not qs_bin:
+        return []
+    rdir = runtime_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    cache_file = rdir / "qs-peers.json"
+    now = time.time()
+
+    if not force and cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if now - float(cached.get("ts", 0)) < 4.5:
+                return list(cached.get("peers") or [])
+        except Exception:
+            pass
+
+    try:
+        res = subprocess.run(
+            [qs_bin, "discover", "--timeout", "3"],
+            capture_output=True,
+            text=True,
+            timeout=9,
+        )
+        peers = parse_quickshare_discover_output((res.stdout or "") + "\n" + (res.stderr or ""))
+    except Exception:
+        peers = []
+
+    try:
+        cache_file.write_text(json.dumps({"ts": now, "peers": peers}), encoding="utf-8")
+    except OSError:
+        pass
+    return peers
+
+
+def discover_airdrop_peers() -> list[dict]:
+    ad = run_omdrop_status()
+    if not ad or not ad.get("receiving") or ad.get("visible") is not True:
+        return []
+    try:
+        res = subprocess.run(
+            [omdrop_bin(), "peers", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            items = json.loads(res.stdout)
+            if isinstance(items, list):
+                out = []
+                for p in items:
+                    if isinstance(p, dict) and p.get("mac"):
+                        item = dict(p)
+                        item["protocol"] = "airdrop"
+                        out.append(item)
+                return out
+    except Exception:
+        pass
+    return []
+
+
+def cmd_peers(args: list[str]) -> int:
+    as_json = "--json" in args
+    named = "-n" in args or "--named" in args
+    stream = "--stream" in args
+
+    if named and stream and as_json:
+        # First emit Quick Share peers (which carry their names immediately).
+        for qp in discover_quickshare_peers(force=True):
+            if qp.get("name"):
+                sys.stdout.write(
+                    json.dumps({"mac": qp["mac"], "name": qp["name"], "protocol": "quickshare"}) + "\n"
+                )
+                sys.stdout.flush()
+
+        # Then stream AirDrop name resolution if AirDrop is active.
+        ad = run_omdrop_status()
+        if ad and ad.get("receiving") and ad.get("visible") is True:
+            proc = subprocess.Popen(
+                [omdrop_bin(), "peers", "--json", "-n", "--stream"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    obj["protocol"] = "airdrop"
+                    sys.stdout.write(json.dumps(obj) + "\n")
+                    sys.stdout.flush()
+                except Exception:
+                    pass
+            return proc.wait()
+        return 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_qs = pool.submit(discover_quickshare_peers, False)
+        fut_ad = pool.submit(discover_airdrop_peers)
+        peers = fut_ad.result() + fut_qs.result()
+
+    if as_json:
+        print(json.dumps(peers))
+        return 0
+
+    if not peers:
+        print("No nearby devices found.")
+        return 0
+    for p in peers:
+        proto = "Quick Share" if p.get("protocol") == "quickshare" else "AirDrop"
+        label = p.get("name") or p["mac"]
+        print(f"{label} [{proto}] ({p['mac']})")
+    return 0
+
+
+def pick_paths(kind: str, start_dir: str, title: str) -> list[str]:
+    picker = os.environ.get("OMSHARE_PICKER")
+    cmd = [picker, kind, start_dir, title] if picker else [sys.executable, str(PROJ / "bin" / "pick.py"), kind, start_dir, title]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return []
+    return [line for line in res.stdout.splitlines() if line.strip()]
+
+
+def describe_files(files: list[str]) -> str:
+    if len(files) == 1:
+        return Path(files[0]).name
+    return f"{len(files)} files"
+
+
+def cmd_send(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="omshare send", add_help=False)
+    parser.add_argument("--pick", action="store_true")
+    parser.add_argument("--to", dest="target", default="")
+    parser.add_argument("files", nargs="*")
+    parsed, unknown = parser.parse_known_args(args)
+
+    target = parsed.target.strip()
+    files = list(parsed.files)
+    settings = load_settings()
+
+    if parsed.pick and not files:
+        start_dir = settings["send_from"] if (settings["send_from"] and Path(settings["send_from"]).is_dir()) else settings["download_dir"]
+        files = pick_paths("files", start_dir, "Choose files to send")
+        if not files:
+            return 1
+        parent = str(Path(files[0]).resolve().parent)
+        save_settings({"send_from": parent})
+
+    if not files:
+        sys.stderr.write("omshare: specify files to send or pass --pick.\n")
+        return 2
+
+    if target.lower().startswith("qs:"):
+        qs_bin = find_quickshare()
+        if not qs_bin:
+            sys.stderr.write("omshare: quickshare-cli is not installed.\n")
+            return 1
+        qs_id = target[3:]
+        label = describe_files(files)
+        print(f"Preparing {label}...", flush=True)
+
+        cmd = [
+            qs_bin,
+            "send",
+            "--to",
+            qs_id,
+            "-y",
+            "--timeout",
+            "15",
+            "--name",
+            settings["name"],
+            *files,
+        ]
+        child = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+
+        def forward_term(signum: int, _frame: object) -> None:
+            if child.poll() is None:
+                try:
+                    child.terminate()
+                except ProcessLookupError:
+                    pass
+            sys.exit(130)
+
+        signal.signal(signal.SIGTERM, forward_term)
+        signal.signal(signal.SIGINT, forward_term)
+
+        last_pct = -1
+        last_err = ""
+        assert child.stdout is not None
+        while True:
+            chunk: list[str] = []
+            while True:
+                ch = child.stdout.read(1)
+                if not ch:
+                    break
+                chunk.append(ch)
+                if ch in ("\n", "\r"):
+                    break
+            if not chunk:
+                break
+            line = ANSI_RE.sub("", "".join(chunk)).strip()
+            if not line:
+                continue
+            m_pct = QS_PCT_RE.search(line)
+            if m_pct:
+                pct = int(float(m_pct.group(1)))
+                if pct != last_pct and (pct % 5 == 0 or pct >= 99):
+                    last_pct = pct
+                    print(f"Sending {label} ({pct}%)...", flush=True)
+                continue
+            low = line.lower()
+            if "scanning for devices" in low or "connecting" in low:
+                print(f"Connecting to {qs_id}...", flush=True)
+            elif "waiting" in low or "pin" in low or "consent" in low or "accept" in low:
+                print("Waiting for them to accept...", flush=True)
+            elif "complete" in low or "finished" in low or "sent" in low:
+                print(f"Sent {label}", flush=True)
+            elif "error" in low or "failed" in low or "declined" in low or "rejected" in low or "no quick share" in low or "no discovered" in low:
+                last_err = line
+
+        rc = child.wait()
+        if rc != 0:
+            sys.stderr.write((last_err or f"Quick Share transfer failed (exit {rc}).") + "\n")
+            return rc
+        print(f"Sent {label}", flush=True)
+        return 0
+
+    # Delegate AirDrop targets to omdrop.
+    ad_cmd = [omdrop_bin(), "send"]
+    if target:
+        ad_cmd.extend(["--to", target])
+    ad_cmd.extend(unknown)
+    ad_cmd.extend(files)
+    return subprocess.call(ad_cmd)
+
+
+def extract_safe_url(path: Path) -> str | None:
+    name_low = path.name.lower()
+    try:
+        if name_low.endswith(".url"):
+            text = path.read_text(encoding="utf-8", errors="replace")[:8192]
+            for line in text.splitlines():
+                if line.upper().startswith("URL="):
+                    candidate = line[4:].strip()
+                    parsed = urlparse(candidate)
+                    if parsed.scheme in ("http", "https") and parsed.netloc:
+                        return candidate
+        elif name_low.endswith(".webloc"):
+            import plistlib
+
+            with path.open("rb") as fh:
+                raw = fh.read(65536)
+            pl = plistlib.loads(raw)
+            if isinstance(pl, dict) and isinstance(pl.get("URL"), str):
+                candidate = pl["URL"].strip()
+                parsed = urlparse(candidate)
+                if parsed.scheme in ("http", "https") and parsed.netloc:
+                    return candidate
+    except Exception:
+        return None
+    return None
+
+
+def preview_for_path(path: Path) -> str | None:
+    ext = path.suffix.lower()
+    if ext in IMAGE_EXTS and path.is_file():
+        return str(path)
+    if ext in {".heic", ".heif", ".avif"} and path.is_file() and shutil.which("heif-convert"):
+        pdir = runtime_dir() / "previews"
+        pdir.mkdir(parents=True, exist_ok=True)
+        out = pdir / f"preview.{int(time.time() * 1000)}.jpg"
+        try:
+            res = subprocess.run(
+                ["heif-convert", "-q", "80", str(path), str(out)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if res.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+                return str(out)
+        except Exception:
+            pass
+    return None
+
+
+def arrivals_file() -> Path:
+    return state_dir() / "arrivals.jsonl"
+
+
+def read_omdrop_received() -> list[dict]:
+    try:
+        res = subprocess.run(
+            [omdrop_bin(), "received", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            if isinstance(data, list):
+                out = []
+                for item in data:
+                    if isinstance(item, dict) and isinstance(item.get("path"), str) and isinstance(item.get("time"), (int, float)):
+                        rec = dict(item)
+                        rec.setdefault("protocol", "airdrop")
+                        out.append(rec)
+                return out
+    except Exception:
+        pass
+    return []
+
+
+def read_local_arrivals() -> list[dict]:
+    af = arrivals_file()
+    if not af.is_file():
+        return []
+    out: list[dict] = []
+    try:
+        lines = af.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict) and isinstance(obj.get("path"), str) and isinstance(obj.get("time"), (int, float)):
+                    out.append(obj)
+            except Exception:
+                continue
+    except OSError:
+        pass
+    return out
+
+
+def cmd_received(args: list[str]) -> int:
+    combined = read_local_arrivals() + read_omdrop_received()
+    combined.sort(key=lambda r: int(r.get("time", 0)), reverse=True)
+    deduped: list[dict] = []
+    seen_paths: set[tuple[str, int]] = set()
+    for item in combined:
+        p = str(item["path"])[:4096]
+        t = int(item["time"])
+        bucket = (p, t // 5000)
+        if bucket in seen_paths:
+            continue
+        seen_paths.add(bucket)
+        deduped.append(item)
+        if len(deduped) >= 12:
+            break
+
+    if "--json" in args:
+        print(json.dumps(deduped))
+        return 0
+    for r in deduped:
+        print(f"{r.get('protocol', 'file')}: {r['path']}")
+    return 0
+
+
+def play_chime() -> None:
+    if mock_dir() is not None:
+        return
+    settings = load_settings()
+    if not settings["sound"]:
+        return
+    chime = PROJ / "share" / "sounds" / "blip.wav"
+    if not chime.is_file():
+        return
+    if shutil.which("pw-play"):
+        subprocess.Popen(["pw-play", "--volume", "0.6", str(chime)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif shutil.which("paplay"):
+        subprocess.Popen(["paplay", str(chime)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_handle(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="omshare handle", add_help=False)
+    parser.add_argument("path")
+    parser.add_argument("--protocol", default="quickshare")
+    parser.add_argument("--started", type=int, default=None)
+    parser.add_argument("--sender", default="")
+    parsed = parser.parse_args(args)
+
+    fpath = Path(parsed.path).resolve()
+    if not fpath.exists():
+        return 1
+
+    now_ms = int(time.time() * 1000)
+    prev = preview_for_path(fpath)
+    record: dict[str, object] = {
+        "path": str(fpath),
+        "time": now_ms,
+        "protocol": parsed.protocol,
+    }
+    if parsed.started:
+        record["started"] = parsed.started
+    if prev:
+        record["preview"] = prev
+    if parsed.sender:
+        record["sender"] = parsed.sender[:120]
+
+    sdir = state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    with (sdir / "arrivals.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+    settings = load_settings()
+    url = extract_safe_url(fpath)
+
+    if mock_dir() is None:
+        if shutil.which("wl-copy"):
+            try:
+                if url:
+                    subprocess.run(["wl-copy"], input=url.encode("utf-8"), timeout=2)
+                elif prev and fpath.suffix.lower() in {".png", ".jpg", ".jpeg"}:
+                    mime = "image/png" if fpath.suffix.lower() == ".png" else "image/jpeg"
+                    with fpath.open("rb") as img_fh:
+                        subprocess.Popen(["wl-copy", "--type", mime], stdin=img_fh)
+                else:
+                    subprocess.run(["wl-copy"], input=str(fpath).encode("utf-8"), timeout=2)
+            except Exception:
+                pass
+
+        play_chime()
+
+        safe_name = fpath.name.replace("<", "‹").replace(">", "›")[:140]
+        proto_label = "Quick Share" if parsed.protocol == "quickshare" else "AirDrop"
+        title = f"Received via {proto_label}"
+        if parsed.sender:
+            safe_sender = parsed.sender.replace("<", "‹").replace(">", "›")[:60]
+            title = f"{proto_label} from {safe_sender}"
+
+        if shutil.which("notify-send"):
+            subprocess.Popen(
+                ["notify-send", "--app-name=Omshare", title, url if url else safe_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        if url and settings["open_links"] == "always":
+            subprocess.Popen(
+                ["xdg-open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+    panel_refresh()
+    return 0
+
+
+def cmd_act(args: list[str]) -> int:
+    if len(args) < 2:
+        sys.stderr.write("usage: omshare act open|shell|browse FILE\n")
+        return 2
+    action, target = args[0], args[1]
+    fpath = Path(target)
+    if action == "open":
+        url = extract_safe_url(fpath)
+        if url:
+            subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return 0
+        if fpath.exists():
+            if shutil.which("nautilus"):
+                subprocess.Popen(
+                    ["nautilus", "--select", str(fpath)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            else:
+                subprocess.Popen(
+                    ["xdg-open", str(fpath.parent if fpath.is_file() else fpath)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            return 0
+        return 1
+    if action == "browse":
+        folder = fpath.parent if fpath.is_file() else fpath
+        subprocess.Popen(["xdg-open", str(folder)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
+    if action == "shell":
+        folder = fpath.parent if fpath.is_file() else fpath
+        term = shutil.which("omarchy-default-terminal") or shutil.which("xdg-terminal-exec") or "alacritty"
+        subprocess.Popen([term], cwd=str(folder), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return 0
+    return 2
+
+
+def cmd_name(args: list[str]) -> int:
+    settings = load_settings()
+    if not args:
+        print(settings["name"])
+        return 0
+    new_name = args[0]
+    if not new_name.strip():
+        sys.stderr.write("The name can't be empty.\n")
+        return 2
+    if len(new_name) > 63:
+        sys.stderr.write(f"The name can be 63 characters at most; this one has {len(new_name)}.\n")
+        return 2
+    if "/" in new_name or "\\" in new_name or any(ord(c) < 32 for c in new_name):
+        sys.stderr.write("The name contains invalid characters.\n")
+        return 2
+
+    save_settings({"name": new_name})
+    # Synchronize with omdrop config best-effort.
+    subprocess.run([omdrop_bin(), "name", new_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    if is_quickshare_service_active() and mock_dir() is None:
+        subprocess.run(["systemctl", "--user", "restart", QS_UNIT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    panel_refresh()
+    print(f'Nearby devices will see "{new_name}"')
+    return 0
+
+
+def cmd_dir(args: list[str]) -> int:
+    settings = load_settings()
+    if not args:
+        print(settings["download_dir"])
+        return 0
+    if args[0] == "--pick":
+        chosen = pick_paths("folder", settings["download_dir"], "Save received files to")
+        if not chosen:
+            return 1
+        want = chosen[0]
+    else:
+        want = os.path.expanduser(args[0])
+
+    p = Path(want)
+    if not p.is_dir():
+        sys.stderr.write(f"{want}: not a directory (create it first)\n")
+        return 2
+    resolved = str(p.resolve())
+    save_settings({"download_dir": resolved})
+    subprocess.run([omdrop_bin(), "dir", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    if is_quickshare_service_active() and mock_dir() is None:
+        subprocess.run(["systemctl", "--user", "restart", QS_UNIT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    panel_refresh()
+    print(f"Files will land in {resolved}")
+    return 0
+
+
+def cmd_sound(args: list[str]) -> int:
+    settings = load_settings()
+    if not args:
+        print("on" if settings["sound"] else "off")
+        return 0
+    if args[0] not in ("on", "off"):
+        sys.stderr.write("usage: omshare sound [on|off]\n")
+        return 2
+    save_settings({"sound": args[0] == "on"})
+    subprocess.run([omdrop_bin(), "sound", args[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+    panel_refresh()
+    return 0
+
+
+def cmd_receive_mode(args: list[str]) -> int:
+    settings = load_settings()
+    if not args:
+        print(settings["receive_mode"])
+        return 0
+    if args[0] not in ("auto", "ask"):
+        sys.stderr.write("usage: omshare receive-mode [auto|ask]\n")
+        return 2
+    save_settings({"receive_mode": args[0]})
+    subprocess.run([omdrop_bin(), "receive-mode", args[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+    if is_quickshare_service_active() and mock_dir() is None:
+        subprocess.run(["systemctl", "--user", "restart", QS_UNIT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    panel_refresh()
+    return 0
+
+
+def cmd_open_links(args: list[str]) -> int:
+    settings = load_settings()
+    if not args:
+        print(settings["open_links"])
+        return 0
+    if args[0] not in ("always", "never", "contacts"):
+        sys.stderr.write("usage: omshare open-links [always|never|contacts]\n")
+        return 2
+    save_settings({"open_links": args[0]})
+    subprocess.run([omdrop_bin(), "open-links", args[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+    panel_refresh()
+    return 0
+
+
+def cmd_visibility(args: list[str]) -> int:
+    settings = load_settings()
+    if not args:
+        print(settings["visibility"])
+        return 0
+    if args[0] not in ("everyone", "contacts"):
+        sys.stderr.write("usage: omshare visibility [everyone|contacts]\n")
+        return 2
+    save_settings({"visibility": args[0]})
+    subprocess.run([omdrop_bin(), "visibility", args[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    if is_quickshare_service_active() and mock_dir() is None:
+        subprocess.run(["systemctl", "--user", "restart", QS_UNIT], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6)
+    panel_refresh()
+    return 0
+
+
+def cmd_senders(args: list[str]) -> int:
+    rc = subprocess.call([omdrop_bin(), "senders", *args])
+    panel_refresh()
+    return rc
+
+
+def cmd_setup_interactive(_args: list[str]) -> int:
+    print("=== Omshare Backend Setup (Quick Share + AirDrop) ===\n")
+    qs_bin = find_quickshare()
+    if qs_bin:
+        print(f"[✓] Quick Share backend found at {qs_bin}")
+    else:
+        print("[•] Building & installing quickshare-cli (Android & Windows Quick Share)...")
+        if not shutil.which("cargo"):
+            print("    Rust/cargo is required to build quickshare-cli. Installing rust via pacman...")
+            subprocess.run(["sudo", "pacman", "-S", "--needed", "rust", "protobuf", "pkgconf"])
+        with tempfile.TemporaryDirectory(prefix="omshare-qs-build-") as tmp:
+            rc = subprocess.call(
+                ["git", "clone", "--depth", "1", "https://github.com/amitpadhan525/quickshare-cli.git", tmp]
+            )
+            if rc == 0:
+                rc = subprocess.call(["cargo", "build", "--release", "--bin", "quickshare"], cwd=tmp)
+            if rc == 0:
+                dest_dir = Path.home() / ".local" / "bin"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(Path(tmp) / "target" / "release" / "quickshare", dest_dir / "quickshare")
+                os.chmod(dest_dir / "quickshare", 0o755)
+                print(f"[✓] Installed quickshare to {dest_dir / 'quickshare'}")
+            else:
+                print("[!] Failed to build quickshare-cli.")
+
+    if ufw_blocks_port(45333, ipv6_awdl=False):
+        print("\n[•] Adding UFW rule for Quick Share (TCP 45333)...")
+        subprocess.call(["sudo", "ufw", "allow", "45333/tcp", "comment", "Omshare Quick Share receiver"])
+
+    ad = run_omdrop_status()
+    ad_installed = ad is not None and ad.get("visible") is not None
+    if ad_installed:
+        print("[✓] Apple AirDrop radio backend is installed.")
+        if ufw_blocks_port(8771, ipv6_awdl=True):
+            subprocess.call([omdrop_bin(), "firewall", "add"])
+    elif has_apple_awdl_hardware():
+        ans = input("\nApple Broadcom Wi-Fi detected. Also install AirDrop support (omdrop-awdl)? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            subprocess.call([omdrop_bin(), "setup"])
+
+    panel_refresh()
+    input("\nSetup finished. Press Enter to close...")
+    return 0
+
+
+def cmd_install_backends(_args: list[str]) -> int:
+    for launcher in (
+        ["omarchy-launch-floating-terminal-with-presentation", str(SELF), "setup-interactive"],
+        ["xdg-terminal-exec", str(SELF), "setup-interactive"],
+        ["ghostty", "-e", str(SELF), "setup-interactive"],
+        ["alacritty", "-e", str(SELF), "setup-interactive"],
+        ["kitty", str(SELF), "setup-interactive"],
+    ):
+        if shutil.which(launcher[0]):
+            subprocess.Popen(launcher, start_new_session=True)
+            return 0
+    return cmd_setup_interactive([])
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    cmd = argv[0] if argv else "status"
+    rest = argv[1:] if argv else []
+
+    dispatch = {
+        "status": cmd_status,
+        "on": cmd_on,
+        "start": cmd_on,
+        "off": cmd_off,
+        "stop": cmd_off,
+        "toggle": cmd_toggle,
+        "doctor": cmd_doctor,
+        "peers": cmd_peers,
+        "list": cmd_peers,
+        "send": cmd_send,
+        "received": cmd_received,
+        "handle": cmd_handle,
+        "act": cmd_act,
+        "name": cmd_name,
+        "dir": cmd_dir,
+        "sound": cmd_sound,
+        "receive-mode": cmd_receive_mode,
+        "open-links": cmd_open_links,
+        "visibility": cmd_visibility,
+        "vis": cmd_visibility,
+        "senders": cmd_senders,
+        "install-driver": cmd_install_backends,
+        "install-backends": cmd_install_backends,
+        "setup": cmd_setup_interactive,
+        "setup-interactive": cmd_setup_interactive,
+    }
+
+    if cmd in ("-V", "--version", "version"):
+        print(f"omshare {read_manifest_version()}")
+        return 0
+    if cmd in ("-h", "--help", "help"):
+        print(
+            "Usage: omshare <command>\n\n"
+            "Commands:\n"
+            "  on [once|1m..60m|forever]   Become visible in AirDrop & Quick Share\n"
+            "  off                         Stop receiving and close window\n"
+            "  toggle [window]             Toggle receiving on or off\n"
+            "  status [--json]             Show unified AirDrop & Quick Share status\n"
+            "  peers [--json] [-n --stream] Discover nearby Apple, Android & Windows peers\n"
+            "  send [--pick] --to <peer>   Send files via AirDrop or Quick Share\n"
+            "  received [--json]           List recent received files and links\n"
+            "  name [NAME]                 Get or set advertised device name\n"
+            "  dir [--pick|PATH]           Get or set download folder\n"
+            "  receive-mode [auto|ask]     Accept automatically or ask first\n"
+            "  open-links [always|never]   Control automatic opening of received links\n"
+            "  visibility [everyone|contacts] Set audience policy\n"
+            "  doctor [--json]             Check AirDrop & Quick Share prerequisites\n"
+            "  setup                       Interactive setup for Quick Share & AirDrop\n"
+        )
+        return 0
+
+    fn = dispatch.get(cmd)
+    if not fn:
+        # Fallback to omdrop for advanced AirDrop-specific commands (identity, firewall, links).
+        return subprocess.call([omdrop_bin(), cmd, *rest])
+    return fn(rest)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

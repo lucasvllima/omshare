@@ -1,0 +1,255 @@
+import json
+import os
+import pathlib
+import re
+import stat
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+OMSHARE_BIN = REPO_ROOT / "bin" / "omshare"
+
+
+def write_executable(path: pathlib.Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class OmshareUnifiedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="omshare-test-")
+        self.base = pathlib.Path(self.tmp.name)
+        self.xdg_cfg = self.base / "config"
+        self.xdg_state = self.base / "state"
+        self.xdg_run = self.base / "run"
+        self.mock_state = self.base / "mock"
+        self.dl_dir = self.base / "Downloads"
+        for d in (self.xdg_cfg, self.xdg_state, self.xdg_run, self.mock_state, self.dl_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        self.fake_omdrop = self.base / "fake-omdrop"
+        self.fake_qs = self.base / "fake-quickshare"
+        self.fake_picker = self.base / "fake-picker"
+
+        # Default fake omdrop: installed and toggleable via mock state file.
+        write_executable(
+            self.fake_omdrop,
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+state_dir = pathlib.Path({str(self.mock_state)!r})
+ad_on = (state_dir / "ad_active").is_file()
+ad_installed = not (state_dir / "ad_missing").is_file()
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+if cmd == "status" and "--json" in sys.argv:
+    print(json.dumps({{
+        "receiving": ad_on,
+        "visible": (True if ad_on else False) if ad_installed else None,
+        "remaining": 600 if ad_on else None,
+        "name": "TestMac",
+        "dir": {str(self.dl_dir)!r},
+        "mode": "timed" if ad_on else "off",
+        "reason": None,
+        "sound": True,
+        "visibility": "everyone",
+        "senders": 1,
+    }}))
+elif cmd == "on":
+    (state_dir / "ad_active").write_text("1")
+elif cmd == "off":
+    (state_dir / "ad_active").unlink(missing_ok=True)
+elif cmd == "peers" and "--stream" in sys.argv:
+    print(json.dumps({{"mac": "aa:bb:cc:dd:ee:ff", "name": "Luke's iPhone <img src=x>"}}), flush=True)
+elif cmd == "peers":
+    print(json.dumps([{{"mac": "aa:bb:cc:dd:ee:ff", "rssi": -48, "name": "Luke's iPhone <img src=x>"}}]))
+elif cmd == "received":
+    print(json.dumps([{{"path": {str(self.dl_dir / "iphone.jpg")!r}, "time": 1700000001000}}]))
+elif cmd == "send":
+    (state_dir / "ad_sent").write_text(" ".join(sys.argv[2:]))
+    print("Sent via AirDrop")
+else:
+    sys.exit(0)
+""",
+        )
+
+        write_executable(
+            self.fake_qs,
+            f"""#!/usr/bin/env python3
+import pathlib, sys
+state_dir = pathlib.Path({str(self.mock_state)!r})
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "discover":
+    print("Scanning for Quick Share devices (3s)...")
+    print("  Pixel 10 [Work]          [Wi-Fi] type=Phone   id=Ab9Z target=192.168.1.25:45333")
+    print("  <img src=evil>           [BLE/L2CAP] type=Tablet  id=Xy12 target=11:22:33:44:55:66 PSM #129")
+elif cmd == "send":
+    (state_dir / "qs_sent").write_text(" ".join(sys.argv[2:]))
+    print("Scanning for devices (15s)...")
+    print("  sample.txt             [███████████░░░░░░░░░░░]  50.0%  5 KB / 10 KB · 1 MB/s")
+    print("Transfer complete.")
+""",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def run_cli(self, *args: str, qs_present: bool = True, awdl_hw: bool = True) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
+        env["XDG_STATE_HOME"] = str(self.xdg_state)
+        env["XDG_RUNTIME_DIR"] = str(self.xdg_run)
+        env["OMSHARE_MOCK_STATE_DIR"] = str(self.mock_state)
+        env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
+        env["OMSHARE_QUICKSHARE"] = str(self.fake_qs) if qs_present else ""
+        env["OMSHARE_HAS_AWDL_HW"] = "1" if awdl_hw else "0"
+        env["OMDROP_UFW_ETC"] = str(self.base / "no-ufw")
+        return subprocess.run(
+            [str(OMSHARE_BIN), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+
+    def test_dual_backend_lifecycle_and_status(self) -> None:
+        st0 = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertFalse(st0["receiving"])
+        self.assertEqual(st0["visible"], False)
+        self.assertEqual(set(st0["installed_protocols"]), {"airdrop", "quickshare"})
+
+        res_on = self.run_cli("on", "10m")
+        self.assertEqual(res_on.returncode, 0, res_on.stderr)
+
+        st1 = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertTrue(st1["receiving"])
+        self.assertIs(st1["visible"], True)
+        self.assertEqual(st1["mode"], "timed")
+        self.assertGreater(st1["remaining"], 500)
+        self.assertEqual(set(st1["active_protocols"]), {"airdrop", "quickshare"})
+
+        self.assertEqual(self.run_cli("off").returncode, 0)
+        st2 = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertFalse(st2["receiving"])
+
+    def test_quickshare_only_works_without_awdl(self) -> None:
+        (self.mock_state / "ad_missing").write_text("1")
+        st = json.loads(self.run_cli("status", "--json", awdl_hw=False).stdout)
+        self.assertIsNotNone(st["visible"])  # usable is true on non-Apple PCs!
+        self.assertEqual(st["installed_protocols"], ["quickshare"])
+
+        self.assertEqual(self.run_cli("on", "once", awdl_hw=False).returncode, 0)
+        st_on = json.loads(self.run_cli("status", "--json", awdl_hw=False).stdout)
+        self.assertTrue(st_on["receiving"])
+        self.assertIs(st_on["visible"], True)
+        self.assertEqual(st_on["mode"], "once")
+        self.assertEqual(st_on["active_protocols"], ["quickshare"])
+
+    def test_doctor_reports_missing_when_neither_installed(self) -> None:
+        (self.mock_state / "ad_missing").write_text("1")
+        st = json.loads(self.run_cli("status", "--json", qs_present=False).stdout)
+        self.assertIsNone(st["visible"])
+        doc = json.loads(self.run_cli("doctor", "--json", qs_present=False).stdout)
+        self.assertFalse(doc["ready"])
+        self.assertEqual(doc["missing"][0]["id"], "driver")
+
+    def test_unified_peers_discovery_and_brackets_or_markup_names(self) -> None:
+        self.run_cli("on", "5m")
+        peers = json.loads(self.run_cli("peers", "--json").stdout)
+        by_mac = {p["mac"]: p for p in peers}
+        self.assertIn("aa:bb:cc:dd:ee:ff", by_mac)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:ff"]["protocol"], "airdrop")
+        self.assertIn("qs:ab9z", by_mac)
+        self.assertEqual(by_mac["qs:ab9z"]["name"], "Pixel 10 [Work]")
+        self.assertEqual(by_mac["qs:ab9z"]["protocol"], "quickshare")
+        self.assertIn("qs:xy12", by_mac)
+        self.assertEqual(by_mac["qs:xy12"]["name"], "<img src=evil>")
+
+    def test_unified_send_routes_by_protocol(self) -> None:
+        sample = self.base / "report.pdf"
+        sample.write_text("hello", encoding="utf-8")
+
+        res_qs = self.run_cli("send", "--to", "qs:ab9z", str(sample))
+        self.assertEqual(res_qs.returncode, 0, res_qs.stderr)
+        self.assertIn("Preparing report.pdf...", res_qs.stdout)
+        self.assertIn("Sending report.pdf (50%)...", res_qs.stdout)
+        self.assertIn("Sent report.pdf", res_qs.stdout)
+        self.assertIn("--to ab9z", (self.mock_state / "qs_sent").read_text())
+
+        res_ad = self.run_cli("send", "--to", "aa:bb:cc:dd:ee:ff", str(sample))
+        self.assertEqual(res_ad.returncode, 0, res_ad.stderr)
+        self.assertIn("--to aa:bb:cc:dd:ee:ff", (self.mock_state / "ad_sent").read_text())
+
+    def test_arrivals_merge_and_url_safety(self) -> None:
+        good_link = self.dl_dir / "good.url"
+        good_link.write_text("[InternetShortcut]\nURL=https://omarchy.org/plugins\n", encoding="utf-8")
+        evil_link = self.dl_dir / "evil.url"
+        evil_link.write_text("[InternetShortcut]\nURL=javascript:alert(1)\n", encoding="utf-8")
+
+        self.assertEqual(
+            self.run_cli("handle", str(good_link), "--protocol", "quickshare", "--sender", "Pixel 10").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("handle", str(evil_link), "--protocol", "quickshare").returncode,
+            0,
+        )
+
+        rec = json.loads(self.run_cli("received", "--json").stdout)
+        paths = [r["path"] for r in rec]
+        self.assertIn(str(good_link.resolve()), paths)
+        self.assertIn(str(self.dl_dir / "iphone.jpg"), paths)
+
+        # Verify URL extraction rejects javascript: and file: schemes.
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("omshare_mod", str(OMSHARE_BIN))
+        spec = importlib.util.spec_from_loader("omshare_mod", loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(mod.extract_safe_url(good_link), "https://omarchy.org/plugins")
+        self.assertIsNone(mod.extract_safe_url(evil_link))
+
+    def test_settings_sync_quickshare_config(self) -> None:
+        self.assertEqual(self.run_cli("name", "Luke Omarchy").returncode, 0)
+        self.assertEqual(self.run_cli("receive-mode", "ask").returncode, 0)
+        self.assertEqual(self.run_cli("open-links", "contacts").returncode, 0)
+
+        qs_cfg = json.loads((self.xdg_cfg / "quickshare" / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(qs_cfg["device_name"], "Luke Omarchy")
+        self.assertFalse(qs_cfg["auto_accept"])
+
+        st = json.loads(self.run_cli("status", "--json").stdout)
+        self.assertEqual(st["name"], "Luke Omarchy")
+        self.assertEqual(st["receive_mode"], "ask")
+        self.assertEqual(st["open_links"], "contacts")
+
+    def test_qml_ui_safety_and_i18n_parity(self) -> None:
+        en = json.loads((REPO_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+        pt = json.loads((REPO_ROOT / "i18n" / "pt-BR.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(en.keys()), set(pt.keys()), "i18n catalogs must have identical keys")
+
+        for qml_file in REPO_ROOT.glob("*.qml"):
+            text = qml_file.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            for idx, line in enumerate(lines, 1):
+                if re.match(r"^\s*Text\s*\{", line):
+                    block = "\n".join(lines[idx - 1 : idx + 18])
+                    self.assertIn(
+                        "textFormat: Text.PlainText",
+                        block,
+                        f"{qml_file.name}:{idx} Text element missing textFormat: Text.PlainText",
+                    )
+
+        panel_qml = (REPO_ROOT / "Panel.qml").read_text(encoding="utf-8")
+        radar_qml = (REPO_ROOT / "Radar.qml").read_text(encoding="utf-8")
+        # Every dynamic PanelToolTip / ConfirmDialog / PanelHero sink must pass through root.plain(...)
+        self.assertIn("title: root.plain(", panel_qml)
+        self.assertIn("meta: root.plain(", panel_qml)
+        self.assertIn("message: root.plain(", panel_qml)
+        self.assertIn("text: root.plain(root.sendTooltipTemplate", radar_qml)
+
+
+if __name__ == "__main__":
+    unittest.main()

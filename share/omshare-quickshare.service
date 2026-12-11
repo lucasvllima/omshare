@@ -1,0 +1,11 @@
+[Unit]
+Description=Omshare Quick Share Receiver (Android & Windows)
+Documentation=https://github.com/lucasvllima/omshare
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 %h/.config/omarchy/plugins/io.github.lucasvllima.omshare/bin/quickshare-serve.py
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=8

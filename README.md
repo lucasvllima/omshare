@@ -1,0 +1,91 @@
+# Omshare — Unified AirDrop & Quick Share for Omarchy
+
+Send and receive files and links natively with nearby **Android**, **Windows**, **iPhone**, **iPad**, and **Mac** devices from a single bar widget and radar in [Omarchy Linux](https://omarchy.org) — no third-party app required on the phone.
+
+![Omshare preview](preview.png)
+
+> **Built upon Omdrop:** Omshare is built directly on top of **[Omdrop (`netmojo-systems/omdrop-plugin`)](https://github.com/netmojo-systems/omdrop-plugin)** by Brent Kearney, preserving its keyboard-driven Quickshell panel, animated peer radar, and Apple AirDrop stack while unifying it with native Android & Windows **Quick Share** via [`quickshare-cli`](https://github.com/amitpadhan525/quickshare-cli) / [`open-quickshare`](https://github.com/ignotusbucius/open-quickshare).
+
+---
+
+## Highlights
+
+- **One switch, both ecosystems:** Opening a receive window (`1m` to `1h`, `One file, then off`, or `Until I turn it off`) makes your computer discoverable simultaneously in **Android/Windows Quick Share** (over Bluetooth LE + Wi-Fi LAN) and **Apple AirDrop** (over `awdl0`).
+- **Works on any PC or Mac:**
+  - **Quick Share (Android & Windows)** works on **any** Linux PC or Mac with Bluetooth and Wi-Fi.
+  - **AirDrop (iPhone, iPad & Mac)** activates automatically alongside Quick Share whenever an AWDL radio backend (`omdrop-awdl`, `omdrop-bcm4360`, or `omdrop-owl`) is installed.
+- **Unified Radar & Peer List:** Discovers nearby Android, Windows, and Apple devices together, tags each peer with its protocol (`Quick Share` or `AirDrop`), and routes outbound transfers automatically.
+- **Unified Received Drawer & Policies:** Shared device name, download directory, **Ask to receive** consent prompt, clipboard integration (`wl-copy`), and safe URL handling across both protocols.
+- **Multilingual & Theme-native:** Ships live Omarchy translations (`en`, `pt-BR`), follows Omarchy themes and `reduceMotion`, and enforces strict `Text.PlainText` UI safety on all untrusted peer names and filenames.
+
+---
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/lucasvllima/omshare.git --enable
+```
+
+Click the Omshare drop icon on the right side of the bar and press **Install sharing backends** (or run `~/.config/omarchy/plugins/io.github.lucasvllima.omshare/bin/omshare setup`) to build/configure `quickshare-cli` and, on supported Wi-Fi hardware, the AirDrop radio backend.
+
+---
+
+## Supported Backends & Hardware
+
+| Protocol | Target Devices | Backend Used | Hardware Requirement |
+| :--- | :--- | :--- | :--- |
+| **Quick Share** | Android phones/tablets, Chromebooks, Windows 10/11 | [`quickshare-cli`](https://github.com/amitpadhan525/quickshare-cli) (`open-quickshare`) | Any Linux PC or Mac with BlueZ (Bluetooth LE) and Wi-Fi |
+| **AirDrop** | iPhone, iPad, Mac (Everyone & Contacts Only) | [`omdrop-awdl`](https://github.com/netmojo-systems/omdrop-awdl) / [`omdrop-bcm4360`](https://github.com/bydash-xyz/omdrop-bcm4360) / [`Owly`](https://github.com/t4t5/owly) | Apple Silicon Macs (`brcmfmac` AWDL), Intel Macs (BCM4360), or Owly-compatible PC Wi-Fi cards |
+
+### Firewall (UFW)
+
+If UFW is enabled with a default-drop incoming policy, Omshare checks and offers to add the required rules:
+
+- **Quick Share (Wi-Fi LAN):** `sudo ufw allow 45333/tcp comment "Omshare Quick Share receiver"`
+- **AirDrop (`awdl0` link-local IPv6):** `sudo ufw allow in on awdl0 from fe80::/10 to fe80::/10 port 8771 proto tcp comment "Omdrop AirDrop receiver"`
+
+---
+
+## Command-Line Usage
+
+`bin/omshare` drives everything the bar panel does and can also be used directly from a terminal:
+
+```bash
+omshare on 10m                     # Become visible for 10 minutes (AirDrop + Quick Share)
+omshare on once                    # Close automatically after receiving one file
+omshare off                        # Close window and stop receivers
+omshare status                     # Show active protocols and remaining time
+omshare peers                      # Discover nearby Apple, Android, and Windows peers
+omshare send --pick --to qs:ab9z   # Send files to a Quick Share device
+omshare send --pick --to aa:bb:cc  # Send files to an AirDrop device
+omshare received                   # List recent received files and links
+omshare receive-mode ask           # Prompt Accept/Decline before saving incoming files
+omshare name "My Omarchy"          # Set the name shown in AirDrop and Quick Share
+omshare doctor                     # Check backend and firewall readiness
+```
+
+---
+
+## Tests
+
+All tests run completely offline without touching systemd or live Wi-Fi/Bluetooth radios:
+
+```bash
+python3 -m unittest discover -s tests -v
+omarchy plugin validate .
+```
+
+---
+
+## Credits & Acknowledgements
+
+Omshare stands on the shoulders of awesome open-source engineering:
+
+- **[Omdrop (`netmojo-systems/omdrop-plugin`)](https://github.com/netmojo-systems/omdrop-plugin)** and **[`omdrop-awdl`](https://github.com/netmojo-systems/omdrop-awdl)** by **Brent Kearney** — the foundation of this plugin's Quickshell panel, animated radar (`Radar.qml`), icon (`OmdropIcon.qml`), and Apple AirDrop implementation for Omarchy Linux.
+- **[`quickshare-cli`](https://github.com/amitpadhan525/quickshare-cli)** by **Amit Padhan** and **[`open-quickshare`](https://github.com/ignotusbucius/open-quickshare)** (`rqs_lib`, built upon Martichou's `rquickshare` and Martin Alderson's `ble-receiver`) — the Rust implementation of Google's Quick Share / Nearby Connections protocol on Linux.
+
+"AirDrop" is a trademark of Apple Inc. "Quick Share" and "Android" are trademarks of Google LLC. Omshare is an independent community project and is not affiliated with or endorsed by Apple or Google.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

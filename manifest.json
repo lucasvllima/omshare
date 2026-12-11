@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.lucasvllima.omshare",
+  "name": "Omshare - AirDrop & Quick Share",
+  "version": "0.1.0",
+  "author": "Lucas Lima",
+  "license": "MIT",
+  "description": "Unified AirDrop (Apple) and Quick Share (Android & Windows) file sharing for Omarchy Linux, built upon Omdrop.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Omshare",
+    "description": "Become visible to nearby Apple, Android, and Windows devices for a bounded window, receive files and links, and send from a unified radar.",
+    "category": "Network",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "windowMinutes": 10
+    },
+    "schema": [
+      {
+        "key": "windowMinutes",
+        "type": "integer",
+        "label": "Receive window (minutes)",
+        "min": 1,
+        "max": 120,
+        "step": 1,
+        "defaultValue": 10
+      }
+    ]
+  }
+}
