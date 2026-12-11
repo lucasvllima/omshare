@@ -22,6 +22,7 @@
   "detail.visibleAirDrop": "Dispositivos Apple próximos podem ver %1 no AirDrop.",
   "detail.emptyContacts": "Sua lista de contatos está vazia. Adicione e-mails ou telefones de Apple ID abaixo; envios via Quick Share pedirão confirmação.",
   "button.addFirewall": "Liberar regra no firewall",
+  "button.releaseAwdl": "Liberar o awdl0 para o AirDrop",
   "button.installBackends": "Instalar motores de envio",
   "button.installExtraBackend": "Adicionar suporte a %1",
   "row.send": "Enviar arquivo",

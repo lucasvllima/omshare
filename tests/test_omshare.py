@@ -96,7 +96,15 @@ elif cmd == "send":
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def run_cli(self, *args: str, qs_present: bool = True, awdl_hw: bool = True) -> subprocess.CompletedProcess:
+    def run_cli(
+        self,
+        *args: str,
+        qs_present: bool = True,
+        awdl_hw: bool = True,
+        nm_state: str = "100 (unmanaged)",
+        nm_in_config: bool = True,
+        addrgenmode: str = "eui64",
+    ) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
         env["XDG_STATE_HOME"] = str(self.xdg_state)
@@ -105,6 +113,9 @@ elif cmd == "send":
         env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
         env["OMSHARE_QUICKSHARE"] = str(self.fake_qs) if qs_present else ""
         env["OMSHARE_HAS_AWDL_HW"] = "1" if awdl_hw else "0"
+        env["OMSHARE_AWDL_NM_STATE"] = nm_state
+        env["OMSHARE_AWDL_NM_IN_CONFIG"] = "1" if nm_in_config else "0"
+        env["OMSHARE_AWDL_ADDRGENMODE"] = addrgenmode
         env["OMDROP_UFW_ETC"] = str(self.base / "no-ufw")
         return subprocess.run(
             [str(OMSHARE_BIN), *args],
@@ -154,6 +165,70 @@ elif cmd == "send":
         doc = json.loads(self.run_cli("doctor", "--json", qs_present=False).stdout)
         self.assertFalse(doc["ready"])
         self.assertEqual(doc["missing"][0]["id"], "driver")
+
+    def test_doctor_reports_networkmanager_holding_awdl0(self) -> None:
+        # Driver installed, interface present, firmware fine -- and AirDrop dead,
+        # because a managed awdl0 gets no IPv6 link-local and that is the only
+        # address a transfer can land on. Quick Share is unaffected, so this must
+        # be named without making Omshare itself unready.
+        doc = json.loads(
+            self.run_cli("doctor", "--json", nm_state="20 (unavailable)", nm_in_config=False).stdout
+        )
+        self.assertTrue(doc["ready"])
+        ids = [m["id"] for m in doc["missing"]]
+        self.assertIn("awdl-nm", ids)
+        say = next(m["say"] for m in doc["missing"] if m["id"] == "awdl-nm")
+        self.assertIn("awdl0", say)
+
+    def test_doctor_reports_a_runtime_only_release_as_unfixed(self) -> None:
+        # `nmcli device set awdl0 managed no` reads as unmanaged and is undone by
+        # the next boot. Calling that fixed hides a machine that loses AirDrop on
+        # every restart, so the configuration is what counts, not the state.
+        doc = json.loads(
+            self.run_cli("doctor", "--json", nm_state="10 (unmanaged)", nm_in_config=False).stdout
+        )
+        self.assertIn("awdl-nm", [m["id"] for m in doc["missing"]])
+
+    def test_doctor_reports_addrgenmode_none_after_release(self) -> None:
+        # The second half of the same failure, and the one nothing else names:
+        # awdl0 is unmanaged for good, the driver and firmware are fine, and the
+        # kernel still generates no address for it because NetworkManager left
+        # addrgenmode at `none` on its way out.
+        doc = json.loads(
+            self.run_cli("doctor", "--json", nm_state="100 (unmanaged)", addrgenmode="none").stdout
+        )
+        self.assertTrue(doc["ready"])
+        ids = [m["id"] for m in doc["missing"]]
+        self.assertIn("awdl-addrgen", ids)
+        self.assertNotIn("awdl-nm", ids)
+
+    def test_doctor_does_not_stack_both_awdl_items(self) -> None:
+        # While NetworkManager still holds awdl0 the addrgenmode it imposed is a
+        # symptom, not a second thing to fix: naming both reads as two problems.
+        doc = json.loads(
+            self.run_cli(
+                "doctor", "--json", nm_state="20 (unavailable)", nm_in_config=False, addrgenmode="none"
+            ).stdout
+        )
+        ids = [m["id"] for m in doc["missing"]]
+        self.assertIn("awdl-nm", ids)
+        self.assertNotIn("awdl-addrgen", ids)
+
+    def test_doctor_silent_when_awdl0_is_released(self) -> None:
+        doc = json.loads(
+            self.run_cli("doctor", "--json", nm_state="100 (unmanaged)", nm_in_config=True).stdout
+        )
+        self.assertTrue(doc["ready"])
+        self.assertNotIn("awdl-nm", [m["id"] for m in doc["missing"]])
+
+    def test_doctor_ignores_networkmanager_without_airdrop_backend(self) -> None:
+        # No AirDrop backend installed: awdl0's state is nobody's problem, and
+        # reporting it would be noise on every non-Apple PC.
+        (self.mock_state / "ad_missing").write_text("1")
+        doc = json.loads(
+            self.run_cli("doctor", "--json", nm_state="20 (unavailable)", nm_in_config=False).stdout
+        )
+        self.assertNotIn("awdl-nm", [m["id"] for m in doc["missing"]])
 
     def test_unified_peers_discovery_and_brackets_or_markup_names(self) -> None:
         self.run_cli("on", "5m")
@@ -363,6 +438,67 @@ elif cmd == "send":
         )
         txt_rec = next(r for r in rec if r["path"] == str(txt_arrival.resolve()))
         self.assertEqual(txt_rec["kind"], "text")
+
+    def test_airdrop_arrival_is_recorded_without_touching_the_clipboard(self) -> None:
+        # An AirDrop arrival reaches the clipboard through `omdrop watch`, which
+        # reads the receiver's own `stored NAME` lines. Copying it again here
+        # would leave two wl-copy processes contending for one selection, so the
+        # receiver asks for the record alone -- and the record must still appear,
+        # because that is what the Received drawer reads.
+        wl_log = self.base / "wl-copy-airdrop.json"
+        arrival = self.dl_dir / "FromMac.txt"
+        arrival.write_text("hello from the Mac", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
+        env["XDG_STATE_HOME"] = str(self.xdg_state)
+        env["XDG_RUNTIME_DIR"] = str(self.xdg_run)
+        env["OMSHARE_MOCK_STATE_DIR"] = str(self.mock_state)
+        env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
+        env["OMSHARE_WL_COPY_LOG"] = str(wl_log)
+
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "handle", str(arrival), "--protocol", "airdrop",
+             "--no-clipboard", "--sender", "MacBook Pro de Amanda"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(wl_log.exists(), "AirDrop arrivals must not write the clipboard twice")
+
+        rec = json.loads(
+            subprocess.run([str(OMSHARE_BIN), "received", "--json"],
+                           capture_output=True, text=True, env=env).stdout
+        )
+        got = next(r for r in rec if r["path"] == str(arrival.resolve()))
+        self.assertEqual(got["protocol"], "airdrop")
+        self.assertEqual(got["sender"], "MacBook Pro de Amanda")
+
+    def test_handle_survives_an_unwritable_state_dir(self) -> None:
+        # The receiver runs under ProtectHome=read-only. An arrival whose record
+        # cannot be written must still reach the clipboard and still exit 0:
+        # unhandled, this killed the handler after the file was already stored.
+        wl_log = self.base / "wl-copy-ro.json"
+        arrival = self.dl_dir / "Clipboard-ro.txt"
+        arrival.write_text("still copied", encoding="utf-8")
+        blocked = self.base / "blocked-state"
+        blocked.write_text("not a directory", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
+        env["XDG_STATE_HOME"] = str(blocked)
+        env["XDG_RUNTIME_DIR"] = str(self.xdg_run)
+        env["OMSHARE_MOCK_STATE_DIR"] = str(self.mock_state)
+        env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
+        env["OMSHARE_WL_COPY_LOG"] = str(wl_log)
+
+        res = subprocess.run(
+            [str(OMSHARE_BIN), "handle", str(arrival), "--protocol", "quickshare", "--kind", "text"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("could not record the arrival", res.stderr)
+        copied = json.loads(wl_log.read_text(encoding="utf-8"))
+        self.assertEqual(copied["text"], "still copied")
 
     def test_qml_ui_safety_and_i18n_parity(self) -> None:
         en = json.loads((REPO_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))

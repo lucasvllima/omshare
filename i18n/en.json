@@ -22,6 +22,7 @@
   "detail.visibleAirDrop": "Nearby Apple devices can see %1 in AirDrop.",
   "detail.emptyContacts": "Your known-senders list is empty. Add Apple ID emails or phone numbers below; Quick Share transfers will ask for confirmation.",
   "button.addFirewall": "Add the firewall rule",
+  "button.releaseAwdl": "Release awdl0 for AirDrop",
   "button.installBackends": "Install sharing backends",
   "button.installExtraBackend": "Add %1 support",
   "row.send": "Send a file",

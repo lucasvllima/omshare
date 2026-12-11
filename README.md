@@ -46,6 +46,40 @@ If UFW is enabled with a default-drop incoming policy, Omshare checks and offers
 - **Quick Share (Wi-Fi LAN):** `sudo ufw allow 45333/tcp comment "Omshare Quick Share receiver"`
 - **AirDrop (`awdl0` link-local IPv6):** `sudo ufw allow in on awdl0 from fe80::/10 to fe80::/10 port 8771 proto tcp comment "Omdrop AirDrop receiver"`
 
+### Troubleshooting: Quick Share works but no AirDrop devices appear
+
+AirDrop is carried entirely over the IPv6 **link-local** address of `awdl0` — it is the only
+address an AirDrop transfer is sent from or delivered to. If `awdl0` has no link-local address,
+`omshare status` reports **Quick Share** only and no Apple device ever shows up in the radar,
+even with correct hardware, a loaded driver and live firmware:
+
+```bash
+ip -6 addr show dev awdl0 scope link     # must print an inet6 fe80::… line
+omshare doctor                           # names the blocker if there is one
+```
+
+The usual cause is **NetworkManager still managing `awdl0`**, which gives it a randomised MAC and
+no link-local. The driver package ships the fix as a vendor snippet
+(`/usr/lib/NetworkManager/conf.d/99-awdl-unmanaged.conf`), but that is not enough on its own:
+NetworkManager merges `conf.d` **per key**, reads `/etc` after `/usr/lib`, and a plain
+`unmanaged-devices=` line in *any* `/etc` snippet **replaces** the vendor list instead of adding
+to it. One unrelated file keeping its own interface unmanaged is therefore enough to silently drop
+`awdl0` — and `nmcli general reload conf` cannot bring it back, because the setting was never in
+force to reload. Check what is actually in effect with:
+
+```bash
+NetworkManager --print-config | grep -A2 '\[keyfile\]'
+nmcli -g GENERAL.STATE device show awdl0   # "(unmanaged)" is what you want
+```
+
+`omshare setup` repairs this by writing `/etc/NetworkManager/conf.d/zz-omshare-awdl-unmanaged.conf`,
+which is read after every other snippet and **appends** `awdl0` with `+=`:
+
+```ini
+[keyfile]
+unmanaged-devices+=interface-name:awdl0
+```
+
 ---
 
 ## Command-Line Usage

@@ -360,6 +360,219 @@ def has_apple_awdl_hardware() -> bool:
     return False
 
 
+# NetworkManager must leave awdl0 alone. A managed awdl0 is given a randomised
+# MAC and no IPv6 link-local, and the link-local is the only address an AirDrop
+# transfer can ever be delivered to -- so a managed awdl0 means no AirDrop at
+# all, however healthy every other surface looks.
+#
+# The driver package ships the setting as a vendor file
+# (/usr/lib/NetworkManager/conf.d/99-awdl-unmanaged.conf), and that is NOT
+# enough on its own. NetworkManager merges conf.d per key, reads /etc after
+# /usr/lib, and a plain `unmanaged-devices=` in any /etc snippet REPLACES the
+# vendor list rather than adding to it. One unrelated snippet keeping its own
+# interface unmanaged is therefore enough to drop awdl0 from the effective
+# configuration, and no amount of `nmcli general reload conf` brings it back:
+# the setting was never in force to reload. Diagnosed 2026-12-11, where
+# lerd-dns-link.conf (`unmanaged-devices=interface-name:lerd0`) silently voided
+# AirDrop on a machine whose driver, interface and firmware were all fine.
+#
+# So own the last word instead of trusting the vendor file: a `zz-` snippet in
+# /etc, read after every other one, that APPENDS awdl0 with `+=`.
+AWDL_NM_CONF = Path("/etc/NetworkManager/conf.d/zz-omshare-awdl-unmanaged.conf")
+AWDL_NM_CONF_BODY = (
+    "# Written by Omshare. NetworkManager must not manage awdl0: a managed awdl0\n"
+    "# gets no IPv6 link-local, and that is the only address AirDrop delivers to.\n"
+    "#\n"
+    "# `+=` and the `zz-` name are both load-bearing. conf.d is merged per key and\n"
+    "# read in order, so a plain `unmanaged-devices=` in any other /etc snippet\n"
+    "# would replace this list instead of adding to it.\n"
+    "[keyfile]\n"
+    "unmanaged-devices+=interface-name:awdl0\n"
+)
+
+
+def awdl_nm_state() -> str | None:
+    """NetworkManager's own state for awdl0, or None when NM is not in the picture."""
+    override = os.environ.get("OMSHARE_AWDL_NM_STATE")
+    if override is not None:
+        return override or None
+    if not shutil.which("nmcli"):
+        return None
+    try:
+        if subprocess.run(["systemctl", "is-active", "--quiet", "NetworkManager"], timeout=3).returncode != 0:
+            return None
+        res = subprocess.run(
+            ["nmcli", "-g", "GENERAL.STATE", "device", "show", "awdl0"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+    except Exception:
+        return None
+    return (res.stdout or "").strip() or None
+
+
+def awdl_unmanaged_in_nm_config() -> bool:
+    """Whether NetworkManager's merged configuration leaves awdl0 alone for good."""
+    override = os.environ.get("OMSHARE_AWDL_NM_IN_CONFIG")
+    if override is not None:
+        return override == "1"
+    if not shutil.which("NetworkManager"):
+        return False
+    try:
+        res = subprocess.run(
+            ["NetworkManager", "--print-config"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+    except Exception:
+        return False
+    for line in (res.stdout or "").splitlines():
+        key, _, value = line.partition("=")
+        if key.strip() != "unmanaged-devices":
+            continue
+        for spec in value.split(","):
+            spec = spec.strip()
+            if spec in ("*", "interface-name:awdl0", "awdl0"):
+                return True
+    return False
+
+
+def awdl_nm_blocks() -> bool:
+    """True when NetworkManager still holds awdl0, which voids AirDrop entirely."""
+    state = awdl_nm_state()
+    if state is None:
+        return False
+    # A runtime release (`nmcli device set awdl0 managed no`) reads as unmanaged
+    # and is undone by the next boot. Only the configuration counts as fixed.
+    return "(unmanaged)" not in state or not awdl_unmanaged_in_nm_config()
+
+
+def awdl_addrgenmode_none() -> bool:
+    """Whether awdl0 is barred from ever getting an IPv6 address of its own.
+
+    NetworkManager sets addrgenmode `none` on a device it takes over and does
+    not put it back when the device is released, so this outlives the managing
+    it came from: a released, unmanaged awdl0 with a live radio and a healthy
+    firmware still gets no link-local, and AirDrop is dead with every other
+    surface clean. The system default is eui64, so `none` here is never ours.
+    """
+    override = os.environ.get("OMSHARE_AWDL_ADDRGENMODE")
+    if override is not None:
+        return override == "none"
+    try:
+        # 0 eui64, 1 none, 2 stable-privacy, 3 random.
+        return Path("/proc/sys/net/ipv6/conf/awdl0/addr_gen_mode").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def awdl_has_carrier() -> bool:
+    """Whether awdl0 is operationally up. It is not, until the radio is on."""
+    override = os.environ.get("OMSHARE_AWDL_CARRIER")
+    if override is not None:
+        return override == "1"
+    try:
+        return Path("/sys/class/net/awdl0/carrier").read_text().strip() == "1"
+    except OSError:
+        return False
+
+
+def awdl_has_link_local() -> bool:
+    """The address AirDrop is carried over. Without it there is no AirDrop at all."""
+    override = os.environ.get("OMSHARE_AWDL_LINK_LOCAL")
+    if override is not None:
+        return override == "1"
+    try:
+        res = subprocess.run(
+            ["ip", "-6", "addr", "show", "dev", "awdl0", "scope", "link"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+    except Exception:
+        return False
+    return "inet6" in (res.stdout or "")
+
+
+def ensure_awdl_unmanaged() -> bool:
+    """Release awdl0 from NetworkManager, for real. Interactive: uses sudo."""
+    if not awdl_nm_blocks():
+        # Already released for good -- but a link poisoned while it was managed
+        # does not heal on its own, so the address still has to be checked.
+        return repair_awdl_addrgenmode()
+    print(
+        f"\n[•] NetworkManager is still managing awdl0 ({awdl_nm_state()}), "
+        "which leaves AirDrop with no address to receive on."
+    )
+    res = subprocess.run(
+        ["sudo", "tee", str(AWDL_NM_CONF)],
+        input=AWDL_NM_CONF_BODY,
+        text=True,
+        stdout=subprocess.DEVNULL,
+    )
+    if res.returncode != 0:
+        print(f"[!] Could not write {AWDL_NM_CONF}. AirDrop will stay unavailable.")
+        return False
+    subprocess.call(["sudo", "nmcli", "general", "reload", "conf"])
+    if awdl_nm_blocks():
+        print(
+            f"[!] awdl0 is still managed ({awdl_nm_state()}). "
+            f"{AWDL_NM_CONF} is in place, so a restart will apply it."
+        )
+        return False
+    print("[✓] awdl0 released from NetworkManager.")
+    return repair_awdl_addrgenmode()
+
+
+def repair_awdl_addrgenmode() -> bool:
+    """Give an already-poisoned awdl0 its link-local back. Interactive: uses sudo.
+
+    Released is not the same as addressable. NetworkManager sets addrgenmode
+    `none` on a device it takes over, and nothing puts it back when the device
+    is later released -- so the kernel generates no link-local for it, however
+    unmanaged it now is, and AirDrop stays dead with every other surface clean.
+    The interface's own link-local has to be unblocked by hand exactly once, for
+    the interface that was already poisoned; once the NetworkManager snippet is
+    in place from boot, a fresh awdl0 is never touched and inherits the
+    system default.
+
+    `addrgenmode` only takes effect as the link comes up, so the link is
+    bounced. Safe here: this runs from setup, never inside an open window.
+    """
+    if awdl_has_link_local():
+        return True
+    if not Path("/sys/class/net/awdl0").exists():
+        return False
+    print("[•] awdl0 has no IPv6 link-local: NetworkManager left it with addrgenmode `none`.")
+    rc = subprocess.call(["sudo", "ip", "link", "set", "awdl0", "addrgenmode", "eui64"])
+    if rc == 0:
+        subprocess.call(["sudo", "ip", "link", "set", "awdl0", "down"])
+        subprocess.call(["sudo", "ip", "link", "set", "awdl0", "up"])
+        for _ in range(20):
+            if awdl_has_link_local():
+                break
+            time.sleep(0.5)
+    if awdl_has_link_local():
+        print("[✓] awdl0 has its link-local address; AirDrop can receive.")
+        return True
+    # No address yet is the expected, correct answer while the radio is off:
+    # the kernel generates a link-local as the link gains carrier, and an AWDL
+    # link gains carrier only once the firmware has AWDL enabled -- which is
+    # what opening a window does. Demanding the address here reported a healthy
+    # machine as broken and named a Wi-Fi driver reload as the way out, which is
+    # the same wrong turn the panel's old no_awdl0 text took.
+    if not awdl_has_carrier():
+        print("[✓] addrgenmode set to eui64; awdl0 takes its address when the radio comes up.")
+        return True
+    print(
+        "[!] awdl0 has carrier but still no link-local. Recreating it brings one up:\n"
+        "    sudo /usr/lib/omdrop/awdl-up --reload   (briefly drops Wi-Fi)"
+    )
+    return False
+
+
 def ufw_blocks_port(port: int, ipv6_awdl: bool = False) -> bool:
     etc = Path(os.environ.get("OMDROP_UFW_ETC") or "/etc")
     conf = etc / "ufw" / "ufw.conf"
@@ -666,11 +879,36 @@ def cmd_doctor(args: list[str]) -> int:
             }
         )
 
+    # A blocker no working panel can see for itself: the driver is installed,
+    # the interface exists, the firmware is fine, and AirDrop is still dead
+    # because NetworkManager holds awdl0 and so it has no link-local. Reported
+    # like the firewall item -- named, fixable, and never making Omshare itself
+    # unready, because Quick Share is unaffected and works throughout.
+    if ad_info["installed"] and awdl_nm_blocks():
+        missing.append(
+            {
+                "id": "awdl-nm",
+                "say": "NetworkManager is managing awdl0, so AirDrop has no address to receive on. "
+                "Click below to release it.",
+            }
+        )
+
+    if ad_info["installed"] and not awdl_nm_blocks() and awdl_addrgenmode_none():
+        missing.append(
+            {
+                "id": "awdl-addrgen",
+                "say": "awdl0 is set to generate no IPv6 address, so AirDrop cannot receive. "
+                "Click below to fix it.",
+            }
+        )
+
     if "--json" in args:
         print(
             json.dumps(
                 {
-                    "ready": not any(m["id"] != "firewall" for m in missing),
+                    "ready": not any(
+                        m["id"] not in ("firewall", "awdl-nm", "awdl-addrgen") for m in missing
+                    ),
                     "missing": missing,
                     "offers": offers,
                 }
@@ -1369,6 +1607,13 @@ def cmd_handle(args: list[str]) -> int:
     parser.add_argument("--started", type=int, default=None)
     parser.add_argument("--sender", default="")
     parser.add_argument("--kind", default="")
+    # AirDrop arrivals come with their clipboard already written: `omdrop watch`
+    # reads the receiver's `stored NAME` lines and runs its own copy_to_clipboard,
+    # which decodes HEIC and knows the image types. Copying again here would put
+    # two wl-copy processes on the same selection for one arrival, and the winner
+    # would be whichever forked last. So the caller says who owns the clipboard,
+    # and for AirDrop it is not us -- we only owe the arrival its record.
+    parser.add_argument("--no-clipboard", action="store_true")
     parsed = parser.parse_args(args)
 
     fpath = Path(parsed.path).resolve()
@@ -1403,12 +1648,24 @@ def cmd_handle(args: list[str]) -> int:
     if parsed.sender:
         record["sender"] = parsed.sender[:120]
 
-    sdir = state_dir()
-    sdir.mkdir(parents=True, exist_ok=True)
-    with (sdir / "arrivals.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record) + "\n")
+    # The record is what the Received drawer reads, and losing it must not cost
+    # the arrival its clipboard and its chime. The AirDrop receiver runs under
+    # ProtectHome=read-only with an explicit ReadWritePaths, so an unwritable
+    # state directory is a configuration this has to survive and report, not
+    # die on: unhandled, it took the whole handler down after the file was
+    # already stored, and with stderr discarded by the caller it looked like
+    # nothing had happened at all.
+    try:
+        sdir = state_dir()
+        sdir.mkdir(parents=True, exist_ok=True)
+        with (sdir / "arrivals.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    except OSError as exc:
+        sys.stderr.write(f"omshare: could not record the arrival in {state_dir()}: {exc}\n")
 
-    if url:
+    if parsed.no_clipboard:
+        pass
+    elif url:
         copy_value_to_clipboard(url.encode("utf-8"))
     elif text_snippet:
         copy_value_to_clipboard(text_snippet.encode("utf-8"), "text/plain;charset=utf-8")
@@ -1689,6 +1946,10 @@ def install_airdrop_backend_interactive() -> None:
                 else:
                     print("[!] Commit verification failed for omdrop-awdl.")
 
+    # The driver package only drops the vendor NetworkManager snippet; making it
+    # true on a running system is ours to do.
+    ensure_awdl_unmanaged()
+
     if ufw_blocks_port(8771, ipv6_awdl=True):
         print("\n[•] Adding UFW rule for Apple AirDrop (awdl0 TCP 8771)...")
         subprocess.call([omdrop_bin(), "firewall", "install"])
@@ -1735,6 +1996,9 @@ def cmd_setup_interactive(_args: list[str]) -> int:
     ad_installed = ad is not None and ad.get("visible") is not None
     if ad_installed:
         print("[✓] Apple AirDrop radio backend is installed.")
+        # Installed is not the same as usable: check the one thing that silently
+        # voids it on a machine where everything else is in place.
+        ensure_awdl_unmanaged()
         if ufw_blocks_port(8771, ipv6_awdl=True):
             subprocess.call([omdrop_bin(), "firewall", "install"])
     elif has_apple_awdl_hardware():
