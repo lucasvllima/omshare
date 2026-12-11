@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
 import re
@@ -38,7 +39,7 @@ AWDL_MIN_VER = "0.11.0"
 AIRDROP_RECEIVER_PKGS = ["python-libarchive-c", "keyutils"]
 
 QS_DISCOVER_RE = re.compile(
-    r"^\s*(.+?)\s+\[(BLE/L2CAP|BLE/GATT|Wi-Fi|Unknown)\]\s+type=(\S+)\s+id=(\S+)\s+target=(.+?)\s*$"
+    r"^\s*(.+?)\s+\[(BLE/L2CAP|BLE/GATT|Wi-Fi|Unknown)\]\s+type=(\S+)\s+id=(.+?)\s+target=(.+?)\s*$"
 )
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
 QS_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)%")
@@ -688,32 +689,39 @@ def cmd_doctor(args: list[str]) -> int:
 
 
 def parse_quickshare_discover_output(text: str) -> list[dict]:
-    peers: list[dict] = []
-    seen: set[str] = set()
+    by_key: dict[str, dict] = {}
+    order: list[str] = []
     for raw_line in text.splitlines():
         clean = ANSI_RE.sub("", raw_line)
         m = QS_DISCOVER_RE.match(clean)
         if not m:
             continue
         name, transport, rtype, eid, _target = m.groups()
-        key = f"qs:{eid.lower()}"
-        if key in seen:
-            continue
-        seen.add(key)
         clean_name = name.strip()[:255]
+        eid = eid.strip()
         if clean_name == "<unnamed>":
             clean_name = f"Android ({eid})"
-        peers.append(
-            {
+            match_token = eid.lower()
+        else:
+            # Target by device name so ephemeral mDNS ports or rotated BLE MACs
+            # while the user is in the file chooser still match reliably.
+            match_token = clean_name.lower()
+        key = f"qs:{match_token}"
+        rssi = -52 if transport == "Wi-Fi" else -66
+        if key not in by_key:
+            order.append(key)
+            by_key[key] = {
                 "mac": key,
                 "name": clean_name,
-                "rssi": -52 if transport == "Wi-Fi" else -66,
+                "rssi": rssi,
                 "protocol": "quickshare",
                 "transport": transport,
                 "device_type": rtype,
             }
-        )
-    return peers
+        elif transport == "Wi-Fi" and by_key[key]["transport"] != "Wi-Fi":
+            by_key[key]["transport"] = "Wi-Fi"
+            by_key[key]["rssi"] = -52
+    return [by_key[k] for k in order]
 
 
 def discover_quickshare_peers(force: bool = False) -> list[dict]:
@@ -723,32 +731,42 @@ def discover_quickshare_peers(force: bool = False) -> list[dict]:
     rdir = runtime_dir()
     rdir.mkdir(parents=True, exist_ok=True)
     cache_file = rdir / "qs-peers.json"
-    now = time.time()
+    lock_file = rdir / "qs-discover.lock"
 
-    if not force and cache_file.is_file():
+    with lock_file.open("w", encoding="utf-8") as lock_fh:
         try:
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            if now - float(cached.get("ts", 0)) < 4.5:
-                return list(cached.get("peers") or [])
-        except Exception:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
             pass
 
-    try:
-        res = subprocess.run(
-            [qs_bin, "discover", "--timeout", "3"],
-            capture_output=True,
-            text=True,
-            timeout=9,
-        )
-        peers = parse_quickshare_discover_output((res.stdout or "") + "\n" + (res.stderr or ""))
-    except Exception:
-        peers = []
+        now = time.time()
+        if cache_file.is_file():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                age = now - float(cached.get("ts", 0))
+                # Even with force=True, reuse a scan that finished within the last 1.5s
+                # so peersProc and namesProc don't run back-to-back BLE scans on hci0.
+                if age < (1.5 if force else 4.5):
+                    return list(cached.get("peers") or [])
+            except Exception:
+                pass
 
-    try:
-        cache_file.write_text(json.dumps({"ts": now, "peers": peers}), encoding="utf-8")
-    except OSError:
-        pass
-    return peers
+        try:
+            res = subprocess.run(
+                [qs_bin, "discover", "--timeout", "3"],
+                capture_output=True,
+                text=True,
+                timeout=9,
+            )
+            peers = parse_quickshare_discover_output((res.stdout or "") + "\n" + (res.stderr or ""))
+        except Exception:
+            peers = []
+
+        try:
+            cache_file.write_text(json.dumps({"ts": time.time(), "peers": peers}), encoding="utf-8")
+        except OSError:
+            pass
+        return peers
 
 
 def discover_airdrop_peers() -> list[dict]:
@@ -840,7 +858,11 @@ def pick_paths(kind: str, start_dir: str, title: str) -> list[str]:
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         return []
-    return [line for line in res.stdout.splitlines() if line.strip()]
+    # `bin/pick.py files` NUL-delimits chosen paths (`path1\0path2\0`), whereas
+    # `bin/pick.py folder` prints a single newline-terminated directory path.
+    if "\0" in res.stdout:
+        return [p for p in res.stdout.split("\0") if p.strip()]
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
 def describe_files(files: list[str]) -> str:

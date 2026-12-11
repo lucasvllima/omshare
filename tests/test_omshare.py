@@ -80,6 +80,8 @@ state_dir = pathlib.Path({str(self.mock_state)!r})
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
 if cmd == "discover":
     print("Scanning for Quick Share devices (3s)...")
+    print("  Z Fold7 de Lucas         [BLE/L2CAP] type=Phone   id=ble://Z Fold7 de Lucas target=29:81:57:EB:3B:47 PSM #132")
+    print("  Z Fold7 de Lucas         [Wi-Fi] type=Phone   id=10.0.0.90:53601 target=10.0.0.90:53601")
     print("  Pixel 10 [Work]          [Wi-Fi] type=Phone   id=Ab9Z target=192.168.1.25:45333")
     print("  <img src=evil>           [BLE/L2CAP] type=Tablet  id=Xy12 target=11:22:33:44:55:66 PSM #129")
 elif cmd == "send":
@@ -158,22 +160,47 @@ elif cmd == "send":
         by_mac = {p["mac"]: p for p in peers}
         self.assertIn("aa:bb:cc:dd:ee:ff", by_mac)
         self.assertEqual(by_mac["aa:bb:cc:dd:ee:ff"]["protocol"], "airdrop")
-        self.assertIn("qs:ab9z", by_mac)
-        self.assertEqual(by_mac["qs:ab9z"]["name"], "Pixel 10 [Work]")
-        self.assertEqual(by_mac["qs:ab9z"]["protocol"], "quickshare")
-        self.assertIn("qs:xy12", by_mac)
-        self.assertEqual(by_mac["qs:xy12"]["name"], "<img src=evil>")
+        # BLE (with spaces in id=ble://...) + Wi-Fi for Z Fold7 must deduplicate into one Wi-Fi entry
+        self.assertIn("qs:z fold7 de lucas", by_mac)
+        self.assertEqual(by_mac["qs:z fold7 de lucas"]["name"], "Z Fold7 de Lucas")
+        self.assertEqual(by_mac["qs:z fold7 de lucas"]["transport"], "Wi-Fi")
+        self.assertEqual(len([p for p in peers if p["name"] == "Z Fold7 de Lucas"]), 1)
+        self.assertIn("qs:pixel 10 [work]", by_mac)
+        self.assertEqual(by_mac["qs:pixel 10 [work]"]["name"], "Pixel 10 [Work]")
+        self.assertEqual(by_mac["qs:pixel 10 [work]"]["protocol"], "quickshare")
+        self.assertIn("qs:<img src=evil>", by_mac)
+        self.assertEqual(by_mac["qs:<img src=evil>"]["name"], "<img src=evil>")
 
     def test_unified_send_routes_by_protocol(self) -> None:
         sample = self.base / "report.pdf"
         sample.write_text("hello", encoding="utf-8")
 
-        res_qs = self.run_cli("send", "--to", "qs:ab9z", str(sample))
+        # Regression test: pick.py outputs NUL-delimited file paths ("/path/to/report.pdf\0")
+        write_executable(
+            self.fake_picker,
+            f"#!/usr/bin/env python3\nimport sys\nsys.stdout.write({str(sample)!r} + '\\0')\n",
+        )
+        env = os.environ.copy()
+        env["XDG_CONFIG_HOME"] = str(self.xdg_cfg)
+        env["XDG_STATE_HOME"] = str(self.xdg_state)
+        env["XDG_RUNTIME_DIR"] = str(self.xdg_run)
+        env["OMSHARE_MOCK_STATE_DIR"] = str(self.mock_state)
+        env["OMSHARE_OMDROP"] = str(self.fake_omdrop)
+        env["OMSHARE_QUICKSHARE"] = str(self.fake_qs)
+        env["OMSHARE_PICKER"] = str(self.fake_picker)
+
+        res_qs = subprocess.run(
+            [str(OMSHARE_BIN), "send", "--pick", "--to", "qs:z fold7 de lucas"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
         self.assertEqual(res_qs.returncode, 0, res_qs.stderr)
         self.assertIn("Preparing report.pdf...", res_qs.stdout)
         self.assertIn("Sending report.pdf (50%)...", res_qs.stdout)
         self.assertIn("Sent report.pdf", res_qs.stdout)
-        self.assertIn("--to ab9z", (self.mock_state / "qs_sent").read_text())
+        self.assertIn("--to z fold7 de lucas", (self.mock_state / "qs_sent").read_text())
 
         res_ad = self.run_cli("send", "--to", "aa:bb:cc:dd:ee:ff", str(sample))
         self.assertEqual(res_ad.returncode, 0, res_ad.stderr)
