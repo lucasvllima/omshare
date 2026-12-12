@@ -2039,7 +2039,21 @@ def cmd_setup_interactive(_args: list[str]) -> int:
                 else ""
             )
             if rc == 0 and head == QUICKSHARE_COMMIT:
-                rc = subprocess.call(["cargo", "build", "--release", "--bin", "quickshare"], cwd=tmp)
+                # --locked, and not merely the pinned commit above. Verifying the
+                # source tree and then letting Cargo resolve dependencies freely
+                # pins only the code we read: with the workspace lockfile absent,
+                # stale, or inconsistent, Cargo writes a new one and the binary
+                # installed into ~/.local/bin carries transitive code that was
+                # never pinned and never reviewed. --locked makes Cargo use
+                # Cargo.lock exactly as committed and fail instead of rewriting
+                # it, so the build either matches the reviewed dependency set or
+                # does not happen. (Reported in the marketplace security review
+                # of 41d5c94; the pinned commit does ship a consistent
+                # workspace Cargo.lock, verified with `cargo metadata --locked`.)
+                rc = subprocess.call(
+                    ["cargo", "build", "--locked", "--release", "--bin", "quickshare"],
+                    cwd=tmp,
+                )
             else:
                 rc = 1
             if rc == 0:

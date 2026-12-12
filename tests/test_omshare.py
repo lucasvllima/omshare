@@ -609,6 +609,21 @@ elif cmd == "send":
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(counter.read_text(), "1", "only the BLE dial failure is retried")
 
+    def test_backend_build_pins_its_dependencies(self) -> None:
+        # Pinning the source commit pins only the code we read. Without --locked,
+        # an absent or stale workspace lockfile lets Cargo resolve a different
+        # dependency set, and the installed binary carries transitive code that
+        # was never pinned. The build is not exercised here -- it needs network
+        # and minutes of compilation -- so the invariant is asserted where it
+        # lives, in the command that setup runs.
+        source = OMSHARE_BIN.read_text(encoding="utf-8")
+        build_lines = [
+            line for line in source.splitlines()
+            if '"cargo"' in line and '"build"' in line
+        ]
+        self.assertEqual(len(build_lines), 1, "expected exactly one cargo build invocation")
+        self.assertIn('"--locked"', build_lines[0])
+
     def test_qml_ui_safety_and_i18n_parity(self) -> None:
         en = json.loads((REPO_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
         pt = json.loads((REPO_ROOT / "i18n" / "pt-BR.json").read_text(encoding="utf-8"))
