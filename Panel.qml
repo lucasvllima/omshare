@@ -784,8 +784,7 @@ Panel {
   Process {
     id: toggleProc
     command: [root.cli, "toggle", root.windowArg]
-    // A refusal is the interesting case: the CLI declines rather than
-    // pretending, and without this the panel would just sit there.
+    // The CLI also reports an AirDrop failure when Quick Share opens.
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.lastError = text.trim()
@@ -793,7 +792,6 @@ Panel {
     onExited: function(code) {
       if (code !== 0) root.windowAfterStart = false
       root.busy = false
-      if (code === 0) root.lastError = ""
       root.refreshStatus()
     }
   }

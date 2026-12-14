@@ -801,17 +801,21 @@ def cmd_on(args: list[str]) -> int:
                 errors.append((res.stderr or "Could not start Quick Share receiver.").strip())
 
     if ad_installed:
-        res = subprocess.run(
-            [omdrop_bin(), "on", norm_arg],
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        if res.returncode == 0:
-            started_any = True
+        try:
+            res = subprocess.run(
+                [omdrop_bin(), "on", norm_arg],
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append("AirDrop is taking longer than expected to start. Wait a moment, then try again.")
         else:
-            msg = (res.stderr or res.stdout or "Could not start AirDrop radio.").strip()
-            errors.append(msg)
+            if res.returncode == 0:
+                started_any = True
+            else:
+                msg = (res.stderr or res.stdout or "Could not start AirDrop radio.").strip()
+                errors.append(msg)
 
     panel_refresh()
     if not started_any:
