@@ -375,6 +375,26 @@ def parse_window_arg(arg: str) -> tuple[str, int | None, str]:
     raise ValueError(f"Unsupported window duration: {arg}")
 
 
+PCI_DEVICES = Path("/sys/bus/pci/devices")
+
+
+def pci_ids(root: Path = PCI_DEVICES) -> list[tuple[str, str]]:
+    """(vendor, device) of every PCI device, from the IDs the kernel cached.
+
+    Not lspci: it reads each device's config space, which resumes devices that
+    are runtime suspended. On a hybrid laptop that powers up the discrete GPU.
+    """
+    ids = []
+    for dev in root.glob("*"):
+        try:
+            vendor = (dev / "vendor").read_text(encoding="ascii").strip().lower()
+            device = (dev / "device").read_text(encoding="ascii").strip().lower()
+        except (OSError, UnicodeError):
+            continue
+        ids.append((vendor.removeprefix("0x"), device.removeprefix("0x")))
+    return ids
+
+
 def has_apple_awdl_hardware() -> bool:
     if os.environ.get("OMSHARE_HAS_AWDL_HW") is not None:
         return os.environ["OMSHARE_HAS_AWDL_HW"] == "1"
@@ -382,13 +402,10 @@ def has_apple_awdl_hardware() -> bool:
         return True
     if Path("/sys/module/brcmfmac/parameters/awdl_create_flags").exists():
         return True
-    try:
-        out = subprocess.run(["lspci", "-nn"], capture_output=True, text=True, timeout=2).stdout
-        if "14e4:" in out.lower() and ("apple" in out.lower() or "4425" in out.lower() or "4433" in out.lower()):
-            return True
-    except Exception:
-        pass
-    return False
+    ids = pci_ids()
+    broadcom = {device for vendor, device in ids if vendor == "14e4"}
+    is_apple = any(vendor == "106b" for vendor, _ in ids)
+    return bool(broadcom) and (is_apple or bool(broadcom & {"4425", "4433"}))
 
 
 # NetworkManager must leave awdl0 alone. A managed awdl0 is given a randomised
