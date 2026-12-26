@@ -1,12 +1,16 @@
 import base64
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 OMSHARE_BIN = REPO_ROOT / "bin" / "omshare"
@@ -144,6 +148,44 @@ elif cmd == "send":
         self.assertEqual(self.run_cli("off").returncode, 0)
         st2 = json.loads(self.run_cli("status", "--json").stdout)
         self.assertFalse(st2["receiving"])
+
+    def test_awdl_hardware_detection_reads_sysfs_only(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("omshare_cli", str(OMSHARE_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            loader.exec_module(cli)
+
+        cases = [
+            ([("0x14e4", "0x4433")], True),
+            ([("0x14e4", "0x43a0"), ("0x106b", "0x2001")], True),
+            ([("0x14e4", "0x43a0")], False),
+            ([("0x14c3", "0x7925"), ("0x10de", "0x2860")], False),
+            ([("0x10de", "0x4433")], False),
+        ]
+        env = {k: v for k, v in os.environ.items() if k != "OMSHARE_HAS_AWDL_HW"}
+        for n, (devices, expected) in enumerate(cases):
+            root = self.base / f"pci{n}"
+            for i, (vendor, device) in enumerate(devices):
+                d = root / f"0000:0{i}:00.0"
+                d.mkdir(parents=True)
+                (d / "vendor").write_text(vendor + "\n")
+                (d / "device").write_text(device + "\n")
+            ids = cli.pci_ids(root)
+            with (
+                self.subTest(devices=devices),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(cli, "pci_ids", return_value=ids),
+                mock.patch.object(cli.Path, "exists", return_value=False),
+                mock.patch.object(cli.subprocess, "run", side_effect=AssertionError("spawned a process")),
+            ):
+                self.assertIs(cli.has_apple_awdl_hardware(), expected)
+
+    def test_panel_does_not_poll_while_off_and_closed(self) -> None:
+        panel = (REPO_ROOT / "Panel.qml").read_text(encoding="utf-8")
+        timer = next(b for b in re.findall(r"Timer \{.*?\n  \}", panel, re.S) if "statusProc.running = true" in b)
+        self.assertIn("running: root.opened || root.receiving\n", timer)
+        self.assertRegex(panel, r"Component\.onCompleted: \{\n    refreshStatus\(\)")
 
     def test_quickshare_only_works_without_awdl(self) -> None:
         (self.mock_state / "ad_missing").write_text("1")

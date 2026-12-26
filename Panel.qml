@@ -206,6 +206,7 @@ Panel {
   }
 
   Component.onCompleted: {
+    refreshStatus()
     seenUntil = EveryBar.join(root)
     refreshReceived()
   }
@@ -1544,11 +1545,13 @@ Panel {
   // visible soon after; otherwise every 10 s, since each poll is a few dozen
   // processes and the panel's own commands ask for a fresh status when they
   // finish.
+  //
+  // Off with the panel closed there is no window to watch, so nothing polls:
+  // startup, opening the panel and the `refresh` call each ask for a status.
   Timer {
     interval: root.opened && root.receiving && root.visibility !== 1 ? 3000 : 10000
     repeat: true
-    running: true
-    triggeredOnStart: true
+    running: root.opened || root.receiving
     // A timed poll changes nothing, so one already in flight answers it.
     onTriggered: if (!statusProc.running) statusProc.running = true
   }
